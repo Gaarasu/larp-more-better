@@ -2774,6 +2774,7 @@ mod tiled_hardware_tests {
 
         // Live SR->RR toggle safety: when rr_capable() is true (even if booted in SR), full-res RGBA8 RT targets
         // remain unpooled before gbuffer::guide_slot has even registered them.
+        let _ask = crate::dlss::ASK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::dlss::ask_upscaler(Some(crate::dlss::DLSS_RR));
         assert!(crate::dlss::rr_capable());
         assert!(exempt_from_pool(0x9999, &guide_unorm, crate::dlss::rr_capable()));

@@ -111,6 +111,12 @@ static ASKED_RR_SCALE: AtomicU32 = AtomicU32::new(0);
 static ASKED_RR_PRESET: AtomicU32 = AtomicU32::new(RR_PRESET_LAUNCH);
 static TAKEN_RR_PRESET: AtomicU32 = AtomicU32::new(RR_PRESET_LAUNCH);
 
+/// Held by every in-process test that sets the asked upscaler, scale or RR preset (directly or
+/// through `hot_swap`) or asserts what they read back. A test that also holds
+/// `gbuffer::WATCH_TEST_LOCK` takes that one first; nothing takes them the other way round.
+#[cfg(test)]
+pub(crate) static ASK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
 static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
@@ -5181,6 +5187,8 @@ mod rr_tests {
         // `rr_denoising` reads the G-buffer watch flag, which tests that turn
         // it on hold this lock for.
         let _watch = crate::gbuffer::WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // It also asks for an upscaler and reads it back.
+        let _ask = ASK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(parse_rr_preset("default"), Some(0));
         assert_eq!(parse_rr_preset("auto"), Some(0));
         assert_eq!(parse_rr_preset("D"), Some(4));

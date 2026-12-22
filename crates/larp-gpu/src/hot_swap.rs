@@ -1402,9 +1402,9 @@ fn parse_fg_strict(raw: &str) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex as TestMutex;
-
-    static TEST_LOCK: TestMutex<()> = TestMutex::new(());
+    // The tests below set the asked upscaler, scale and RR preset, as some in `dlss` and
+    // `poolheap` do.
+    use crate::dlss::ASK_TEST_LOCK as TEST_LOCK;
 
     /// Polls as before the D3D12 device exists. `LiveProbe::now` reads the
     /// upscaler, which makes the device on a machine that can: from then on a

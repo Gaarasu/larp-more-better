@@ -745,7 +745,7 @@ fn read_dxil(dir: &Path, name: &str) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "requires a hardware D3D12 adapter with mesh shaders and LARP_RECT_HW_DXIL_DIR"]
+#[ignore = "requires a hardware D3D12 adapter with mesh shaders and waves of at least 32 lanes, and LARP_RECT_HW_DXIL_DIR"]
 fn zero_gs_rect_pixel_exact_and_gbv_clean() {
     let dir = PathBuf::from(
         std::env::var("LARP_RECT_HW_DXIL_DIR")

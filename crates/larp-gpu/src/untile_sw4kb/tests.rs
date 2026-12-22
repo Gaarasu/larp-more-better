@@ -4,7 +4,7 @@ use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4,
+    CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
@@ -31,7 +31,7 @@ fn next(seed: &mut u32) -> u32 {
     *seed
 }
 
-fn blackwell_device() -> ID3D12Device {
+fn hardware_device() -> ID3D12Device {
     // SAFETY: factory and adapter methods fill owned COM references.
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
@@ -42,12 +42,9 @@ fn blackwell_device() -> ID3D12Device {
             let name = String::from_utf16_lossy(&desc.Description)
                 .trim_end_matches('\0')
                 .to_owned();
-            if desc.VendorId == 0x10de
-                && name.contains("RTX PRO 6000")
-                && name.contains("Blackwell")
-            {
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
                 println!(
-                    "GB202 adapter {name} ({:04x}:{:04x})",
+                    "hardware adapter {name} ({:04x}:{:04x})",
                     desc.VendorId, desc.DeviceId
                 );
                 let mut device = None;
@@ -56,13 +53,13 @@ fn blackwell_device() -> ID3D12Device {
             }
         }
     }
-    panic!("the GB202 test requires NVIDIA RTX PRO 6000 Blackwell");
+    panic!("no hardware D3D12 adapter");
 }
 
 #[test]
-#[ignore = "requires a native GB202 D3D12 adapter"]
-fn gb202_sw4kb_bit_exact() {
-    let device = blackwell_device();
+#[ignore = "requires a hardware D3D12 adapter"]
+fn sw4kb_bit_exact() {
+    let device = hardware_device();
     let pipeline = Pipeline::new(&device).expect("cs_5_1 pipeline");
     // SAFETY: the device is live and the handles and resources are retained
     // through each fence. The CPU only reads mapped output after completion.
@@ -280,7 +277,7 @@ fn check_debug_messages(device: &ID3D12Device, context: &str) -> (bool, u64) {
     (true, bad)
 }
 
-fn blackwell_agility_device() -> (ID3D12Device, bool, &'static str) {
+fn hardware_agility_device() -> (ID3D12Device, bool, &'static str) {
     // SAFETY: loads Agility SDK 1.620.2 (`.\D3D12\D3D12Core.dll` + `d3d12SDKLayers.dll`) via
     // `ID3D12SDKConfiguration1::CreateDeviceFactory`, falling back to system D3D12 if needed.
     unsafe {
@@ -292,12 +289,9 @@ fn blackwell_agility_device() -> (ID3D12Device, bool, &'static str) {
             let name = String::from_utf16_lossy(&desc.Description)
                 .trim_end_matches('\0')
                 .to_owned();
-            if desc.VendorId == 0x10de
-                && name.contains("RTX PRO 6000")
-                && name.contains("Blackwell")
-            {
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
                 println!(
-                    "GB202 adapter {name} ({:04x}:{:04x})",
+                    "hardware adapter {name} ({:04x}:{:04x})",
                     desc.VendorId, desc.DeviceId
                 );
                 let mut config: Option<ID3D12SDKConfiguration1> = None;
@@ -319,7 +313,7 @@ fn blackwell_agility_device() -> (ID3D12Device, bool, &'static str) {
                     let mut device: Option<ID3D12Device> = None;
                     factory
                         .CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
-                        .expect("Agility 1.620.2 CreateDevice on GB202");
+                        .expect("Agility 1.620.2 CreateDevice");
                     return (device.unwrap(), debug_on, "agility-1.620.2");
                 }
                 let mut debug: Option<ID3D12Debug> = None;
@@ -337,19 +331,19 @@ fn blackwell_agility_device() -> (ID3D12Device, bool, &'static str) {
             }
         }
     }
-    panic!("the GB202 test requires NVIDIA RTX PRO 6000 Blackwell");
+    panic!("no hardware D3D12 adapter");
 }
 
 #[test]
-#[ignore = "requires a native GB202 D3D12 adapter"]
-fn gb202_bg_compute_common_sw4kb_bit_exact_zero_churn_zero_direct_wait() {
-    let (device, debug_requested, runtime_route) = blackwell_agility_device();
+#[ignore = "requires a hardware D3D12 adapter"]
+fn bg_compute_common_sw4kb_bit_exact_zero_churn_zero_direct_wait() {
+    let (device, debug_requested, runtime_route) = hardware_agility_device();
     println!("D3D12 route: {runtime_route} (debug_requested={debug_requested})");
     let device10: ID3D12Device10 = device.cast().expect("ID3D12Device10 required");
     // Use an 8 MiB ring so 16+ MB across 48 surfaces wraps the ring multiple times
     // and also exercises clean ring-full fallback -> recovery without per-batch allocations.
     const TEST_RING_BYTES: u64 = 8 << 20;
-    let mut bg = BgUntiler::new(&device, TEST_RING_BYTES).expect("BgUntiler on GB202");
+    let mut bg = BgUntiler::new(&device, TEST_RING_BYTES).expect("BgUntiler");
     let expected_input_heap = if gpu_upload_supported(&device) {
         D3D12_HEAP_TYPE_GPU_UPLOAD
     } else {
@@ -362,7 +356,7 @@ fn gb202_bg_compute_common_sw4kb_bit_exact_zero_churn_zero_direct_wait() {
     println!("BgUntiler input_heap_type={:?} (gpu_upload_supported={})", bg.input_heap_type, gpu_upload_supported(&device));
     assert_eq!(bg.committed_buffers, 2, "exactly 2 persistent ring buffers allocated at init");
 
-    // SAFETY: live GB202 D3D12Device10, persistent placed texture heap, and synchronized readback.
+    // SAFETY: live D3D12Device10, persistent placed texture heap, and synchronized readback.
     unsafe {
         let tex_heap_desc = D3D12_HEAP_DESC {
             SizeInBytes: 64 << 20,
@@ -658,7 +652,7 @@ fn gb202_bg_compute_common_sw4kb_bit_exact_zero_churn_zero_direct_wait() {
             bg.input_ring.tail,
             bg.output_ring.tail
         );
-        let (info_queue_active, d3d12_errors) = check_debug_messages(&device, "gb202_bg_compute_common");
+        let (info_queue_active, d3d12_errors) = check_debug_messages(&device, "bg_compute_common");
         assert_eq!(d3d12_errors, 0, "expected 0 D3D12 validation errors/warnings");
         assert!(tails > 0 && compared > 0);
         println!(

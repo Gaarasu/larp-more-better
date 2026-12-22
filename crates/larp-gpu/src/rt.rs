@@ -10903,42 +10903,13 @@ mod live_parts_tests {
         assert!(super::post_publication_allowed(&post_ref, 0x7000, 3));
         assert!(super::post_publication_allowed(&post_ref, 0x7008, 0));
 
-        // Discarded recording cancels its own REFITS + pending tokens while preserving newer owners.
         let rec1 = super::alloc_record_id();
         let rec2 = super::alloc_record_id();
-        super::refit_note(0xF100, Some(super::Refit { count: 1, flags: 1, gpu: 0xAA, updates: 0, record_id: rec1 }));
-        super::refit_note(0xF200, Some(super::Refit { count: 1, flags: 1, gpu: 0xBB, updates: 0, record_id: rec2 }));
-        let (tok_d1, tok_d2) = {
-            let mut s = super::heap_slots();
-            let s = s.get_or_insert_with(Slots::default);
-            (s.schedule_pending(0xF100), s.schedule_pending(0xF200))
-        };
         // Independent recordings cannot select an unsubmitted provisional source for update/refit;
         // same recording or submitted source is allowed.
         assert!(!super::is_update_source_ready(rec1, false, rec2));
         assert!(super::is_update_source_ready(rec1, false, rec1));
         assert!(super::is_update_source_ready(rec1, true, rec2));
-
-        {
-            let _unsubmitted = super::UnsubmittedCancel {
-                submitted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                record_id: rec1,
-                dests: vec![],
-                refit_dests: vec![0xF100, 0xF200],
-                pending_tokens: vec![(0xF100, tok_d1)],
-                post_slots: vec![],
-                restore_committed: std::sync::Mutex::new(std::collections::HashMap::new()),
-            };
-        }
-        assert!(super::refit_get(0xF100).is_none(), "discarded recording must remove its own REFIT");
-        assert_eq!(super::refit_get(0xF200).map(|f| f.record_id), Some(rec2), "newer REFIT owner must survive");
-        {
-            let mut s = super::heap_slots();
-            let s = s.get_or_insert_with(Slots::default);
-            assert!(!s.take_pending(0xF100, tok_d1), "discarded pending token must be cancelled");
-            assert!(s.take_pending(0xF200, tok_d2), "unrelated pending token must survive");
-        }
-        super::refit_note(0xF200, None);
 
         hs.register_handle(1, 0x1111, 0xA000, None);
         let old_tok = hs.by_handle[&0x1111].1;
@@ -10962,6 +10933,59 @@ mod live_parts_tests {
             holds: None,
             build_gen: gen_a,
         });
+    }
+
+    #[test]
+    fn a_discarded_recording_removes_only_its_own_refits_and_pending_tokens() {
+        use super::Slots;
+
+        // REFITS holds entries only with `LARP_RT_TL_REFIT` on (the default under Wine, not
+        // on Windows), and the switch is read once per process: run where it is on.
+        const CHILD: &str = "LARP_TEST_RT_REFIT_CANCEL_CHILD";
+        if super::tl_refit_every().is_none() {
+            assert!(std::env::var_os(CHILD).is_none(), "LARP_RT_TL_REFIT=1 left the refits off");
+            let name = "rt::live_parts_tests::a_discarded_recording_removes_only_its_own_refits_and_pending_tokens";
+            let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", name, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .env("LARP_RT_TL_REFIT", "1")
+                .status()
+                .expect("refit cancel test child");
+            assert!(status.success(), "refit cancel test child: {status}");
+            return;
+        }
+
+        // Discarded recording cancels its own REFITS + pending tokens while preserving newer owners.
+        let rec1 = super::alloc_record_id();
+        let rec2 = super::alloc_record_id();
+        super::refit_note(0xF100, Some(super::Refit { count: 1, flags: 1, gpu: 0xAA, updates: 0, record_id: rec1 }));
+        super::refit_note(0xF200, Some(super::Refit { count: 1, flags: 1, gpu: 0xBB, updates: 0, record_id: rec2 }));
+        let (tok_d1, tok_d2) = {
+            let mut s = super::heap_slots();
+            let s = s.get_or_insert_with(Slots::default);
+            (s.schedule_pending(0xF100), s.schedule_pending(0xF200))
+        };
+
+        {
+            let _unsubmitted = super::UnsubmittedCancel {
+                submitted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                record_id: rec1,
+                dests: vec![],
+                refit_dests: vec![0xF100, 0xF200],
+                pending_tokens: vec![(0xF100, tok_d1)],
+                post_slots: vec![],
+                restore_committed: std::sync::Mutex::new(std::collections::HashMap::new()),
+            };
+        }
+        assert!(super::refit_get(0xF100).is_none(), "discarded recording must remove its own REFIT");
+        assert_eq!(super::refit_get(0xF200).map(|f| f.record_id), Some(rec2), "newer REFIT owner must survive");
+        {
+            let mut s = super::heap_slots();
+            let s = s.get_or_insert_with(Slots::default);
+            assert!(!s.take_pending(0xF100, tok_d1), "discarded pending token must be cancelled");
+            assert!(s.take_pending(0xF200, tok_d2), "unrelated pending token must survive");
+        }
+        super::refit_note(0xF200, None);
     }
 
     #[test]

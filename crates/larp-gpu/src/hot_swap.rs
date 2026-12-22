@@ -261,11 +261,12 @@ fn format_fg_label(generated: u32) -> String {
 
 impl EffectiveState {
     fn snapshot() -> Self {
-        Self::snapshot_of_globals(rrraw::probe())
+        Self::snapshot_of_globals(crate::host::host_if_initialized().is_some(), rrraw::probe())
     }
 
-    fn snapshot_of_globals(raw: rrraw::Probe) -> Self {
-        let fg_count = if crate::host::host_if_initialized().is_some() || crate::slfg::live() {
+    /// `live_gpu` picks what `fg` reports: what is generated on a live GPU, else what was asked.
+    fn snapshot_of_globals(live_gpu: bool, raw: rrraw::Probe) -> Self {
+        let fg_count = if live_gpu || crate::slfg::live() {
             effective_fg_generated()
         } else {
             crate::dlssfg::asked_count()
@@ -277,7 +278,9 @@ impl EffectiveState {
         if probe.live_gpu {
             Self::snapshot_with(probe.upscaler_mode, probe.render_scale, probe.fg_generated, probe.raw)
         } else {
-            Self::snapshot_of_globals(probe.raw)
+            // Not the host as it is now: reading the upscaler can make the device after the
+            // probe was taken, and an offline settle never waited for frames to be generated.
+            Self::snapshot_of_globals(false, probe.raw)
         }
     }
 
@@ -1403,6 +1406,15 @@ mod tests {
 
     static TEST_LOCK: TestMutex<()> = TestMutex::new(());
 
+    /// Polls as before the D3D12 device exists. `LiveProbe::now` reads the
+    /// upscaler, which makes the device on a machine that can: from then on a
+    /// live probe settles a request only after the title's world started, which
+    /// no unit test reaches.
+    fn poll_offline(ctrl: &mut Controller, path: &Path, present_seq: u64, now: Instant) {
+        let probe = LiveProbe { live_gpu: false, world_live: true, ..LiveProbe::now() };
+        ctrl.poll_present_with_probe(path, present_seq, now, probe);
+    }
+
     struct Guard;
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -1520,7 +1532,7 @@ mod tests {
 
         // Present 10: reads request, applies immediately, schedules ACK for present 12.
         // APPLIED_SEQ does NOT advance until settled/ACKed (P1-6).
-        ctrl.poll_present_at(&req_path, 10, t0);
+        poll_offline(&mut ctrl, &req_path, 10, t0);
         assert_eq!(dlss::rr_mask_mode(), RrMaskMode::Off);
         assert!(!rrhit::hit_distance_enabled());
         assert_eq!(rrdecode::hit_filter(), HitFilter::Nearest);
@@ -1531,11 +1543,11 @@ mod tests {
         // Present 11: still waiting (only 1 present elapsed); simulate DLSS reset running.
         let before_resets = dlss::reset_count();
         dlss::note_fsr_reset(dlss::reset_req_gen());
-        ctrl.poll_present_at(&req_path, 11, t0 + Duration::from_millis(5));
+        poll_offline(&mut ctrl, &req_path, 11, t0 + Duration::from_millis(5));
         assert!(!ack_path.exists(), "ACK must not fire after only 1 present");
 
         // Present 12: 2 presents elapsed -> atomic ACK written and APPLIED_SEQ updated!
-        ctrl.poll_present_at(&req_path, 12, t0 + Duration::from_millis(10));
+        poll_offline(&mut ctrl, &req_path, 12, t0 + Duration::from_millis(10));
         assert_eq!(current_seq(), 1);
         assert!(ack_path.exists(), "ACK should exist after 2 presents");
         let ack_text = std::fs::read_to_string(&ack_path).unwrap();
@@ -1552,8 +1564,8 @@ mod tests {
 
         // Same seq=1 after poll interval is deduplicated (no state overwrite, no re-ACK).
         std::fs::remove_file(&ack_path).unwrap();
-        ctrl.poll_present_at(&req_path, 20, t0 + Duration::from_millis(100));
-        ctrl.poll_present_at(&req_path, 22, t0 + Duration::from_millis(120));
+        poll_offline(&mut ctrl, &req_path, 20, t0 + Duration::from_millis(100));
+        poll_offline(&mut ctrl, &req_path, 22, t0 + Duration::from_millis(120));
         assert!(!ack_path.exists(), "duplicate seq must be ignored");
 
         // Toggle back to true / bilateral3 / nvidia / bias on seq=2, obeying 50ms throttle.
@@ -1562,14 +1574,14 @@ mod tests {
             r#"{"seq": 2, "arm": "L2_restore", "rr_mask": "bias", "rr_hit_distance": true, "rr_hit_filter": "bilateral3", "texture_bias": "nvidia", "fg": "off"}"#,
         )
         .unwrap();
-        ctrl.poll_present_at(&req_path, 25, t0 + Duration::from_millis(130));
+        poll_offline(&mut ctrl, &req_path, 25, t0 + Duration::from_millis(130));
         assert_eq!(current_seq(), 1);
-        ctrl.poll_present_at(&req_path, 30, t0 + Duration::from_millis(160));
+        poll_offline(&mut ctrl, &req_path, 30, t0 + Duration::from_millis(160));
         assert_eq!(dlss::rr_mask_mode(), RrMaskMode::Bias);
         assert!(rrhit::hit_distance_enabled());
         assert_eq!(rrdecode::hit_filter(), HitFilter::Bilateral3);
         assert_eq!(sampler::effective_bias_state(), (-1.0, true));
-        ctrl.poll_present_at(&req_path, 32, t0 + Duration::from_millis(170));
+        poll_offline(&mut ctrl, &req_path, 32, t0 + Duration::from_millis(170));
         assert_eq!(current_seq(), 2);
         let ack2 = std::fs::read_to_string(&ack_path).unwrap();
         assert!(ack2.contains("\"seq\": 2"), "{ack2}");
@@ -1583,7 +1595,7 @@ mod tests {
             r#"{"seq": 3, "arm": "L3_bad", "rr_hit_filter": "bogus_filter"}"#,
         )
         .unwrap();
-        ctrl.poll_present_at(&req_path, 40, t0 + Duration::from_millis(250));
+        poll_offline(&mut ctrl, &req_path, 40, t0 + Duration::from_millis(250));
         let err_ack = std::fs::read_to_string(&ack_path).unwrap();
         assert!(err_ack.contains("\"seq\": 3"), "{err_ack}");
         assert!(err_ack.contains("\"arm\": \"L3_bad\""), "{err_ack}");
@@ -1730,7 +1742,7 @@ mod tests {
             std::fs::write(&req_path, body).unwrap();
             let dt = Duration::from_millis((i as u64 + 1) * 100);
             let p_base = (i as u64 + 1) * 10;
-            ctrl.poll_present_at(&req_path, p_base, t0 + dt);
+            poll_offline(&mut ctrl, &req_path, p_base, t0 + dt);
             assert!(
                 (dlss::asked_scale_for_upscaler(dlss::DLSS_RR) - expected).abs() < 1e-4,
                 "seq={seq} must clear ASKED_RR_SCALE so DLSS_RR follows {expected}"
@@ -1739,7 +1751,7 @@ mod tests {
                 (dlss::current_render_scale() - expected).abs() < 1e-4,
                 "seq={seq} current_render_scale must equal {expected}"
             );
-            ctrl.poll_present_at(&req_path, p_base + MIN_SETTLE_PRESENTS, t0 + dt + Duration::from_millis(10));
+            poll_offline(&mut ctrl, &req_path, p_base + MIN_SETTLE_PRESENTS, t0 + dt + Duration::from_millis(10));
             let ack = std::fs::read_to_string(&ack_path).unwrap();
             assert!(ack.contains("\"ok\": true"), "{ack}");
             assert!(
@@ -1830,6 +1842,20 @@ mod tests {
         assert!(ack_text.contains("\"upscaler_scale\": 0.5000"), "{ack_text}");
 
         let _ = std::fs::remove_dir_all(req_path.parent().unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires D3D12"]
+    fn an_offline_probe_reports_the_asked_fg_after_the_device_was_made() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = Guard;
+
+        assert!(crate::host::host().is_some(), "needs a D3D12 device");
+        crate::dlssfg::ask(1);
+        // An offline settle does not wait for generated frames, so its ACK must
+        // not read them from the device that appeared after the probe.
+        let probe = LiveProbe { live_gpu: false, world_live: true, ..LiveProbe::now() };
+        assert_eq!(EffectiveState::snapshot_for_probe(probe).fg, "2x");
     }
 
     #[test]

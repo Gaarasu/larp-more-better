@@ -1347,7 +1347,7 @@ mod tests {
         ));
     }
     #[test]
-    #[ignore = "requires isolated output of tools/play-fixture.sh in LARP_SIGNED_ROOT"]
+    #[ignore = "requires isolated output of tools/play-fixture.sh or .py in LARP_SIGNED_ROOT"]
     fn signed_play_handoff() -> Result<()> {
         let root = PathBuf::from(std::env::var_os("LARP_SIGNED_ROOT").context("signed fixture")?);
         ensure!(

@@ -1,4 +1,4 @@
-//! Test title for tools/play-fixture.sh. Never included in the launcher.
+//! Test title for tools/play-fixture.sh and tools/play-fixture.py. Never included in the launcher.
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     assert_eq!(args[0], "run");

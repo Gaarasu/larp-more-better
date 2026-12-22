@@ -7,6 +7,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// `name` (with `.exe` on Windows) under `LARP_TOOLS` (`dxc/bin`, `bin`) or on `PATH`.
+fn find_tool(name: &str) -> Option<PathBuf> {
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let tools = std::env::var_os("LARP_TOOLS").map(PathBuf::from);
+    let under = tools.iter().flat_map(|t| [t.join("dxc/bin"), t.join("bin")]);
+    let path = std::env::var_os("PATH");
+    let on_path = path.iter().flat_map(std::env::split_paths);
+    under.chain(on_path).map(|dir| dir.join(&name)).find(|p| p.is_file())
+}
+
 fn parse_sig_widths(dxil: &[u8], fourcc: FourCC) -> Option<Vec<(u32, u8, bool)>> {
     let c = Container::parse(dxil).ok()?;
     let Some(part) = c.part(fourcc) else {
@@ -184,13 +194,9 @@ fn stages_link_compatible(producer_dxil: &[u8], consumer_dxil: &[u8]) -> bool {
 }
 
 fn validate_dxv_if_present(dxil: &[u8], label: &str) {
-    let Some(tools) = std::env::var_os("LARP_TOOLS").map(PathBuf::from) else {
+    let Some(dxv) = find_tool("dxv") else {
         return;
     };
-    let dxv = tools.join("dxc/bin/dxv");
-    if !dxv.is_file() {
-        return;
-    }
     let tmp = std::env::temp_dir().join(format!(
         "larp-c3gate-{}-{}.dxil",
         std::process::id(),

@@ -4,6 +4,16 @@
 
 use std::path::PathBuf;
 
+/// `name` (with `.exe` on Windows) under `LARP_TOOLS` (`dxc/bin`, `bin`) or on `PATH`.
+fn find_tool(name: &str) -> Option<PathBuf> {
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let tools = std::env::var_os("LARP_TOOLS").map(PathBuf::from);
+    let under = tools.iter().flat_map(|t| [t.join("dxc/bin"), t.join("bin")]);
+    let path = std::env::var_os("PATH");
+    let on_path = path.iter().flat_map(std::env::split_paths);
+    under.chain(on_path).map(|dir| dir.join(&name)).find(|p| p.is_file())
+}
+
 fn corpus_dir() -> (PathBuf, bool) {
     if let Some(dir) = std::env::var_os("LARP_CORPUS_DXBC_DIR") {
         return (PathBuf::from(dir), true);
@@ -294,9 +304,8 @@ fn full_2527_corpus_space4_dxv_and_sass_dump() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let (dir, _) = corpus_dir();
-    let dxv = PathBuf::from("dxv");
     assert!(dir.is_dir(), "missing corpus dir {}", dir.display());
-    assert!(dxv.is_file(), "missing dxv at {}", dxv.display());
+    let dxv = find_tool("dxv").expect("dxv under LARP_TOOLS or on PATH");
 
     larp_shader::emit::set_host_nvidia(true);
     larp_shader::emit::set_host_nvidia_windows(true);

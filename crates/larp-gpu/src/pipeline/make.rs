@@ -4976,6 +4976,9 @@ mod tests {
                     .env(CHILD, mode)
                     .env("LARP_KEEP_DRAWN_PIPELINES", "0")
                     .env("LARP_PRELOAD", if mode == "preload" { "1" } else { "0 " })
+                    // Retention follows a RAM tier when unset (on above 32 GiB); a
+                    // machine at or under it would turn "default" off.
+                    .env("LARP_LOW_MEMORY", "0")
                     .env_remove("LARP_KEEP_LASTING_PIPELINES")
                     .env_remove("LARP_SHADOW_WAIT")
                     .env_remove("LARP_CULL_FIRST");

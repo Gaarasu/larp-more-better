@@ -5995,6 +5995,152 @@ mod bind_tests {
         }
     }
 
+    fn plain_buffer(
+        host: &Host,
+        kind: D3D12_HEAP_TYPE,
+        bytes: u64,
+        state: D3D12_RESOURCE_STATES,
+    ) -> ID3D12Resource {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: kind,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut made = None;
+        // SAFETY: a plain creation of a committed buffer on the host's device.
+        unsafe {
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                state,
+                None,
+                &mut made,
+            )
+        }
+        .expect("CreateCommittedResource");
+        made.expect("a buffer")
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 with the debug layer (LARP_D3D12_DEBUG=1)"]
+    fn card_constants_from_a_shadow_made_without_uav_access_copy_clean_under_the_debug_layer() {
+        let host = host().expect("D3D12 host");
+        assert!(host.debug_layer(), "run with LARP_D3D12_DEBUG=1");
+        // The host's setup asks for DISABLE_BACKGROUND_WORK, which the runtime
+        // refuses without Developer Mode and the debug layer reports as an
+        // error. This test checks only the calls it makes itself.
+        let _ = host.log_messages();
+        const BYTES: u64 = 256;
+        let ramp: Vec<u8> = (0..BYTES)
+            .map(|i| (i as u8).wrapping_mul(3).wrapping_add(7))
+            .collect();
+        let write = |buffer: &ID3D12Resource| {
+            // SAFETY: the buffer is mapped for writing exactly its own size.
+            unsafe {
+                let mut at = std::ptr::null_mut();
+                let none = D3D12_RANGE { Begin: 0, End: 0 };
+                buffer.Map(0, Some(&none), Some(&mut at)).unwrap();
+                std::ptr::copy_nonoverlapping(ramp.as_ptr(), at.cast::<u8>(), ramp.len());
+                buffer.Unmap(0, None);
+            }
+        };
+        let back = plain_buffer(
+            host,
+            D3D12_HEAP_TYPE_READBACK,
+            BYTES,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        // Sources made with no flag: UAV access bits on them are invalid (the
+        // debug layer's id 1332). One in the card's memory, filled by a copy
+        // in the same list, and one in upload memory, filled by the CPU.
+        for (kind, state) in [
+            (D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON),
+            (D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ),
+        ] {
+            let source = plain_buffer(host, kind, BYTES, state);
+            let shadow = crate::shadow::Shadow::pieces(source.clone(), 0x10000, BYTES);
+            let list = host.new_list().unwrap();
+            list.mark_work();
+            if kind == D3D12_HEAP_TYPE_UPLOAD {
+                write(&source);
+            } else {
+                let upload = plain_buffer(
+                    host,
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    BYTES,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                write(&upload);
+                // SAFETY: an open list; both buffers are live and BYTES long.
+                unsafe { list.list.CopyBufferRegion(&source, 0, &upload, 0, BYTES) };
+                list.keep(&upload);
+            }
+            let (constants, at) = list.card_constants_at(&shadow, 0x10000, BYTES).unwrap();
+            assert_eq!(
+                host.log_messages(),
+                None,
+                "{kind:?}: the barriers around the copy broke a D3D12 rule"
+            );
+            let readable = crate::barriers::Buffer::whole(
+                [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
+                [
+                    crate::barriers::ACCESS_SHADER_RESOURCE,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                ],
+                &constants,
+            );
+            crate::barriers::record_buffers(&list, &[readable]);
+            // SAFETY: as above; `at` and the copy's length lie inside the slab.
+            unsafe { list.list.CopyBufferRegion(&back, 0, &constants, at, BYTES) };
+            assert_eq!(
+                host.log_messages(),
+                None,
+                "{kind:?}: the read-back copy broke a D3D12 rule"
+            );
+            list.close();
+            assert_eq!(
+                host.log_messages(),
+                None,
+                "{kind:?}: closing the list broke a D3D12 rule"
+            );
+            host.wait_for_t4_test(&[&list]);
+            assert_eq!(
+                host.log_messages(),
+                None,
+                "{kind:?}: executing the list broke a D3D12 rule"
+            );
+            let mut seen = vec![0u8; ramp.len()];
+            // SAFETY: the read-back buffer is mapped for reading exactly its size.
+            unsafe {
+                let mut at = std::ptr::null_mut();
+                let range = D3D12_RANGE { Begin: 0, End: ramp.len() };
+                back.Map(0, Some(&range), Some(&mut at)).unwrap();
+                std::ptr::copy_nonoverlapping(at.cast::<u8>(), seen.as_mut_ptr(), seen.len());
+                back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            }
+            assert_eq!(seen, ramp, "{kind:?}: the card copy of the constants");
+            assert_eq!(
+                host.log_messages(),
+                None,
+                "{kind:?}: the list closed with a D3D12 error"
+            );
+        }
+    }
+
     fn exercise_bind_slabs_on_hardware(host: &Host) {
         let deep = std::env::var("LARP_TEST_BIND_DEEP").expect("run through in_hardware_child") == "1";
         assert!(bind_pool_on());
@@ -18727,7 +18873,12 @@ impl HostList {
             bind_constant_source_barrier(self, source, true);
         }
         if enhanced {
-            crate::barriers::card_copy_before(self, gpu_written, buffer, at != 0);
+            crate::barriers::card_copy_before(
+                self,
+                gpu_written.map(crate::barriers::CopySource::shaders),
+                buffer,
+                at != 0,
+            );
         }
         // SAFETY: an open list; source and destination are live and disjoint,
         // and each copy range is backed by the corresponding buffer.
@@ -18750,7 +18901,11 @@ impl HostList {
                 self.list.CopyBufferRegion(buffer, at + bytes, zero, 0, room - bytes);
             }
             if enhanced {
-                crate::barriers::card_copy_after(self, gpu_written, buffer);
+                crate::barriers::card_copy_after(
+                    self,
+                    gpu_written.map(crate::barriers::CopySource::shaders),
+                    buffer,
+                );
             } else {
                 self.list.ResourceBarrier(&[transition(buffer, copy_dest, cbv)]);
             }
@@ -18793,11 +18948,13 @@ impl HostList {
         // SYNC_COPY / ACCESS_COPY_SOURCE visibility after GPU buffer writes and
         // omit PIXEL_SHADER_RESOURCE on compute command lists.
         self.mark_work();
-        crate::barriers::card_copy_before(self, Some(&shadow.buffer), buffer, at != 0);
+        // The copy's creation flags are read once and kept (`Shadow::host_shape`).
+        let source = crate::barriers::CopySource::with_flags(&shadow.buffer, shadow.host_shape().1);
+        crate::barriers::card_copy_before(self, Some(source), buffer, at != 0);
         unsafe {
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
         }
-        crate::barriers::card_copy_after(self, Some(&shadow.buffer), buffer);
+        crate::barriers::card_copy_after(self, Some(source), buffer);
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
             std::ptr::from_ref(shadow) as usize,
             address as usize,

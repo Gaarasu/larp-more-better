@@ -2778,9 +2778,101 @@ pub(crate) fn record_buffers(list: &HostList, barriers: &[Buffer]) {
     unsafe { list.list7.Barrier(&[group]) };
 }
 
+/// What can write a card copy's source buffer, which sets the barrier that
+/// orders the copy's read after those writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceWriters {
+    /// Shaders, clears and copies: the buffer was made with
+    /// `ALLOW_UNORDERED_ACCESS`, so UAV access is valid on it.
+    Shaders,
+    /// Copies alone write it, and shaders may read it (constants, SRV). No UAV
+    /// access bit is valid on a buffer made without that flag (the debug
+    /// layer's id 1332, and the list fails to close), so the barriers name
+    /// copy access and the reads' sync and access instead.
+    Copies,
+    /// No GPU write to order: a buffer in upload memory, which the GPU never
+    /// writes (the CPU's writes need no barrier, and the spec allows COPY_SOURCE
+    /// access there but not COPY_DEST: "Upload Heap Resources" in the D3D12
+    /// Enhanced Barriers spec). A readback buffer is never a copy source, so
+    /// it gets no barrier either.
+    Nobody,
+}
+
+/// [`SourceWriters`] of a buffer made with `flags` in a heap of type `heap`.
+/// A buffer made with `ALLOW_UNORDERED_ACCESS` is never in upload or
+/// readback memory, so `heap` decides only for buffers made without it.
+pub(crate) fn source_writers(
+    flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+    heap: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE,
+) -> SourceWriters {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    if flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+        SourceWriters::Shaders
+    } else if heap == D3D12_HEAP_TYPE_UPLOAD || heap == D3D12_HEAP_TYPE_READBACK {
+        SourceWriters::Nobody
+    } else {
+        SourceWriters::Copies
+    }
+}
+
+/// The source of a card copy and who writes it ([`SourceWriters`]).
+#[derive(Clone, Copy)]
+pub(crate) struct CopySource<'a> {
+    resource: &'a ID3D12Resource,
+    writers: SourceWriters,
+}
+
+impl<'a> CopySource<'a> {
+    /// A buffer the caller knows was made with `ALLOW_UNORDERED_ACCESS`.
+    pub(crate) fn shaders(resource: &'a ID3D12Resource) -> Self {
+        Self {
+            resource,
+            writers: SourceWriters::Shaders,
+        }
+    }
+
+    /// `resource`, whose creation flags the caller has already read. Its heap
+    /// is asked of it only when the flags leave the answer open.
+    pub(crate) fn with_flags(
+        resource: &'a ID3D12Resource,
+        flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+    ) -> Self {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        if flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+            return Self::shaders(resource);
+        }
+        let mut heap = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: a plain query of a live buffer, into a local. A buffer with
+        // no heap of its own (a reserved one) answers with an error and is
+        // taken to be in the card's memory.
+        let kind = match unsafe { resource.GetHeapProperties(Some(&mut heap), None) } {
+            Ok(()) => heap.Type,
+            Err(_) => D3D12_HEAP_TYPE_DEFAULT,
+        };
+        Self {
+            resource,
+            writers: source_writers(flags, kind),
+        }
+    }
+
+    /// `resource`, with its flags and heap read from it.
+    pub(crate) fn new(resource: &'a ID3D12Resource) -> Self {
+        // SAFETY: a plain query of a live buffer.
+        let flags = unsafe { resource.GetDesc() }.Flags;
+        Self::with_flags(resource, flags)
+    }
+}
+
 fn card_copy_barriers_before(
     compute: bool,
     src: Option<*mut core::ffi::c_void>,
+    writers: SourceWriters,
     dst: *mut core::ffi::c_void,
     dst_was_readable: bool,
 ) -> ([Buffer; 2], usize) {
@@ -2788,6 +2880,7 @@ fn card_copy_barriers_before(
     // Graphics root/table descriptors use DATA_STATIC_WHILE_SET_AT_EXECUTE, which
     // requires SYNC_DRAW on direct lists in addition to shader/compute/RT stages.
     let dst_read_sync = if compute { SYNC_COMPUTE_SHADING | SYNC_RAYTRACING } else { SYNC_DRAW | SYNC_ALL_SHADING };
+    let dst_read_access = ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE;
     // Scope source waits strictly to GPU buffer writers (UAV shaders, ClearUAV,
     // prior copies) — never SYNC_ALL / ACCESS_COMMON.
     let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
@@ -2803,17 +2896,32 @@ fn card_copy_barriers_before(
     if dst_was_readable {
         barriers[count] = Buffer {
             sync: [dst_read_sync, SYNC_COPY],
-            access: [ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST],
+            access: [dst_read_access, ACCESS_COPY_DEST],
             resource: dst,
             offset: 0,
             size: u64::MAX,
         };
         count += 1;
     }
-    if let Some(src) = src {
+    if let Some(src) = src
+        && writers != SourceWriters::Nobody
+    {
+        let (sync, access) = match writers {
+            SourceWriters::Shaders => (
+                [writer_sync, SYNC_COPY],
+                [writer_access, ACCESS_COPY_SOURCE],
+            ),
+            // Shaders may have read the source before this (a barrier to shader
+            // reads ends in `dst_read_sync`, which a following barrier's
+            // SyncBefore must contain), so those reads come first as well.
+            _ => (
+                [SYNC_COPY | dst_read_sync, SYNC_COPY],
+                [ACCESS_COPY_DEST | dst_read_access, ACCESS_COPY_SOURCE],
+            ),
+        };
         barriers[count] = Buffer {
-            sync: [writer_sync, SYNC_COPY],
-            access: [writer_access, ACCESS_COPY_SOURCE],
+            sync,
+            access,
             resource: src,
             offset: 0,
             size: u64::MAX,
@@ -2826,24 +2934,40 @@ fn card_copy_barriers_before(
 fn card_copy_barriers_after(
     compute: bool,
     src: Option<*mut core::ffi::c_void>,
+    writers: SourceWriters,
     dst: *mut core::ffi::c_void,
 ) -> ([Buffer; 2], usize) {
     let shader_sync = if compute { SYNC_COMPUTE_SHADING | SYNC_RAYTRACING } else { SYNC_ALL_SHADING };
     let dst_read_sync = if compute { SYNC_COMPUTE_SHADING | SYNC_RAYTRACING } else { SYNC_DRAW | SYNC_ALL_SHADING };
+    let dst_read_access = ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE;
     let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
     let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
     let mut barriers = [Buffer {
         sync: [SYNC_COPY, dst_read_sync],
-        access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+        access: [ACCESS_COPY_DEST, dst_read_access],
         resource: dst,
         offset: 0,
         size: u64::MAX,
     }; 2];
     let mut count = 1;
-    if let Some(src) = src {
+    if let Some(src) = src
+        && writers != SourceWriters::Nobody
+    {
+        let (sync, access) = match writers {
+            SourceWriters::Shaders => (
+                [SYNC_COPY, writer_sync],
+                [ACCESS_COPY_SOURCE, writer_access],
+            ),
+            // A later copy into the source, or a shader read of it in this
+            // scope, comes after the copy's read.
+            _ => (
+                [SYNC_COPY, SYNC_COPY | dst_read_sync],
+                [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST | dst_read_access],
+            ),
+        };
         barriers[count] = Buffer {
-            sync: [SYNC_COPY, writer_sync],
-            access: [ACCESS_COPY_SOURCE, writer_access],
+            sync,
+            access,
             resource: src,
             offset: 0,
             size: u64::MAX,
@@ -2857,9 +2981,15 @@ fn card_copy_barriers_after(
 /// a card-side `CopyBufferRegion` (`HostList::card_constants_at`), avoiding
 /// legacy UAV barriers that miss `SYNC_COPY / ACCESS_COPY_SOURCE` visibility and
 /// avoiding graphics-only states on compute command lists.
+///
+/// The source is ordered after what writes it ([`SourceWriters`]): shaders,
+/// clears and copies (UAV and COPY_DEST access) for a buffer made for
+/// unordered access; earlier copies and shader reads (COPY_DEST,
+/// CONSTANT_BUFFER and SHADER_RESOURCE access, no UAV bit) for one made
+/// without; nothing for one in upload or readback memory.
 pub(crate) fn card_copy_before(
     list: &HostList,
-    src: Option<&ID3D12Resource>,
+    src: Option<CopySource<'_>>,
     dst: &ID3D12Resource,
     dst_was_readable: bool,
 ) {
@@ -2868,7 +2998,8 @@ pub(crate) fn card_copy_before(
         == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
     let (barriers, count) = card_copy_barriers_before(
         compute,
-        src.map(ID3D12Resource::as_raw),
+        src.map(|s| s.resource.as_raw()),
+        src.map_or(SourceWriters::Nobody, |s| s.writers),
         dst.as_raw(),
         dst_was_readable,
     );
@@ -2876,12 +3007,18 @@ pub(crate) fn card_copy_before(
 }
 
 /// Makes the destination constant slab readable by shaders and orders subsequent
-/// GPU writes to `src` behind the `CopyBufferRegion`.
-pub(crate) fn card_copy_after(list: &HostList, src: Option<&ID3D12Resource>, dst: &ID3D12Resource) {
+/// GPU writes to `src` (the same writers [`card_copy_before`] orders it after)
+/// behind the `CopyBufferRegion`.
+pub(crate) fn card_copy_after(list: &HostList, src: Option<CopySource<'_>>, dst: &ID3D12Resource) {
     // SAFETY: plain type query on a live command list.
     let compute = unsafe { list.list7.GetType() }
         == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
-    let (barriers, count) = card_copy_barriers_after(compute, src.map(ID3D12Resource::as_raw), dst.as_raw());
+    let (barriers, count) = card_copy_barriers_after(
+        compute,
+        src.map(|s| s.resource.as_raw()),
+        src.map_or(SourceWriters::Nobody, |s| s.writers),
+        dst.as_raw(),
+    );
     record_buffers(list, &barriers[..count]);
 }
 
@@ -6628,14 +6765,16 @@ mod tests {
             assert_eq!(expected_writer_sync & SYNC_ALL, 0);
             assert_eq!(expected_dst_read_sync & SYNC_ALL, 0);
 
-            let (before, n) = card_copy_barriers_before(compute, Some(src), dst, false);
+            let (before, n) =
+                card_copy_barriers_before(compute, Some(src), SourceWriters::Shaders, dst, false);
             assert_eq!(n, 1);
             assert!(buffer_legal(&before[0]));
             assert_eq!(before[0].resource, src);
             assert_eq!(before[0].sync, [expected_writer_sync, SYNC_COPY]);
             assert_eq!(before[0].access, [writer_access, ACCESS_COPY_SOURCE]);
 
-            let (before, n) = card_copy_barriers_before(compute, Some(src), dst, true);
+            let (before, n) =
+                card_copy_barriers_before(compute, Some(src), SourceWriters::Shaders, dst, true);
             assert_eq!(n, 2);
             assert!(buffer_legal(&before[0]) && buffer_legal(&before[1]));
             assert_eq!(before[0].resource, dst);
@@ -6645,7 +6784,8 @@ mod tests {
             assert_eq!(before[1].sync, [expected_writer_sync, SYNC_COPY]);
             assert_eq!(before[1].access, [writer_access, ACCESS_COPY_SOURCE]);
 
-            let (after, n) = card_copy_barriers_after(compute, Some(src), dst);
+            let (after, n) =
+                card_copy_barriers_after(compute, Some(src), SourceWriters::Shaders, dst);
             assert_eq!(n, 2);
             assert!(buffer_legal(&after[0]) && buffer_legal(&after[1]));
             assert_eq!(after[0].resource, dst);
@@ -6654,6 +6794,147 @@ mod tests {
             assert_eq!(after[1].resource, src);
             assert_eq!(after[1].sync, [SYNC_COPY, expected_writer_sync]);
             assert_eq!(after[1].access, [ACCESS_COPY_SOURCE, writer_access]);
+        }
+    }
+
+    #[test]
+    fn a_copy_source_is_written_by_shaders_only_when_made_for_unordered_access() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD,
+            D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+            D3D12_RESOURCE_FLAG_NONE,
+        };
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        for heap in [
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_HEAP_TYPE_CUSTOM,
+            D3D12_HEAP_TYPE_GPU_UPLOAD,
+        ] {
+            assert_eq!(
+                source_writers(uav, heap),
+                SourceWriters::Shaders,
+                "{heap:?} with the flag"
+            );
+            assert_eq!(
+                source_writers(uav | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, heap),
+                SourceWriters::Shaders,
+                "{heap:?} with the flag among others",
+            );
+            assert_eq!(
+                source_writers(D3D12_RESOURCE_FLAG_NONE, heap),
+                SourceWriters::Copies,
+                "{heap:?} without it"
+            );
+            assert_eq!(
+                source_writers(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, heap),
+                SourceWriters::Copies,
+                "{heap:?} without it, other flags",
+            );
+        }
+        for heap in [D3D12_HEAP_TYPE_UPLOAD, D3D12_HEAP_TYPE_READBACK] {
+            assert_eq!(
+                source_writers(D3D12_RESOURCE_FLAG_NONE, heap),
+                SourceWriters::Nobody,
+                "{heap:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_source_without_unordered_access_is_ordered_by_copies_and_shader_reads() {
+        let src = 0x1000usize as *mut core::ffi::c_void;
+        let dst = 0x2000usize as *mut core::ffi::c_void;
+        let readable = ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE;
+        // Shaders can read such a buffer (constants, SRV) around the copy, so the
+        // barriers on both sides carry the same read sync and access as the
+        // destination's, scoped to the queue type.
+        for (compute, read_sync) in [
+            (false, SYNC_DRAW | SYNC_ALL_SHADING),
+            (true, SYNC_COMPUTE_SHADING | SYNC_RAYTRACING),
+        ] {
+            assert_eq!(read_sync & SYNC_ALL, 0);
+            for dst_was_readable in [false, true] {
+                let (before, n) = card_copy_barriers_before(
+                    compute,
+                    Some(src),
+                    SourceWriters::Copies,
+                    dst,
+                    dst_was_readable,
+                );
+                assert_eq!(n, 1 + usize::from(dst_was_readable));
+                let source = &before[n - 1];
+                assert_eq!(source.resource, src);
+                // The sync a preceding barrier to shader reads ends with must be
+                // inside this one's SyncBefore ("Sequential Barriers").
+                assert_eq!(source.sync, [SYNC_COPY | read_sync, SYNC_COPY]);
+                assert_eq!(
+                    source.access,
+                    [ACCESS_COPY_DEST | readable, ACCESS_COPY_SOURCE]
+                );
+                for barrier in &before[..n] {
+                    assert!(buffer_legal(barrier));
+                    assert_eq!(barrier.access[0] & ACCESS_UNORDERED_ACCESS, 0);
+                    assert_eq!(barrier.access[1] & ACCESS_UNORDERED_ACCESS, 0);
+                }
+                if dst_was_readable {
+                    assert_eq!(before[0].resource, dst);
+                }
+            }
+            let (after, n) =
+                card_copy_barriers_after(compute, Some(src), SourceWriters::Copies, dst);
+            assert_eq!(n, 2);
+            assert_eq!(after[0].resource, dst);
+            assert_eq!(after[1].resource, src);
+            assert_eq!(after[1].sync, [SYNC_COPY, SYNC_COPY | read_sync]);
+            assert_eq!(
+                after[1].access,
+                [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST | readable]
+            );
+            for barrier in &after[..n] {
+                assert!(buffer_legal(barrier));
+                assert_eq!(barrier.access[0] & ACCESS_UNORDERED_ACCESS, 0);
+                assert_eq!(barrier.access[1] & ACCESS_UNORDERED_ACCESS, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_source_nothing_on_the_card_writes_gets_no_barrier() {
+        let src = 0x1000usize as *mut core::ffi::c_void;
+        let dst = 0x2000usize as *mut core::ffi::c_void;
+        for compute in [false, true] {
+            let (before, n) =
+                card_copy_barriers_before(compute, Some(src), SourceWriters::Nobody, dst, false);
+            assert_eq!(n, 0);
+            let _ = before;
+            let (before, n) =
+                card_copy_barriers_before(compute, Some(src), SourceWriters::Nobody, dst, true);
+            assert_eq!(n, 1);
+            assert_eq!(before[0].resource, dst);
+            let (after, n) =
+                card_copy_barriers_after(compute, Some(src), SourceWriters::Nobody, dst);
+            assert_eq!(n, 1);
+            assert_eq!(after[0].resource, dst);
+        }
+    }
+
+    #[test]
+    fn a_card_copy_with_no_source_barriers_only_the_destination() {
+        let dst = 0x2000usize as *mut core::ffi::c_void;
+        for compute in [false, true] {
+            for writers in [
+                SourceWriters::Shaders,
+                SourceWriters::Copies,
+                SourceWriters::Nobody,
+            ] {
+                let (_, n) = card_copy_barriers_before(compute, None, writers, dst, false);
+                assert_eq!(n, 0, "{writers:?}");
+                let (before, n) = card_copy_barriers_before(compute, None, writers, dst, true);
+                assert_eq!((n, before[0].resource), (1, dst), "{writers:?}");
+                let (after, n) = card_copy_barriers_after(compute, None, writers, dst);
+                assert_eq!((n, after[0].resource), (1, dst), "{writers:?}");
+            }
         }
     }
 

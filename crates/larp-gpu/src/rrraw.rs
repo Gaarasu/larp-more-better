@@ -399,20 +399,12 @@ fn snapshot_water_bias(list: &HostList, source: energy::BufferSlice<'_>) -> Opti
         &host.device, size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE,
         D3D12_RESOURCE_STATE_COMMON,
     ).ok()?;
-    // The source's writer barriers name UAV access, which a buffer made
-    // without `ALLOW_UNORDERED_ACCESS` must not: the list would fail to close
-    // (E_INVALIDARG) and the process end. Such a buffer is filled by copies
-    // that leave it readable, as `HostList::stage_promoted_cbv` assumes.
-    // SAFETY: a plain query of a live buffer.
-    let uav = unsafe { source.resource.GetDesc() }
-        .Flags
-        .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    let gpu_written = uav.then_some(source.resource);
+    let copy_source = crate::barriers::CopySource::new(source.resource);
     crate::barriers::flush(list);
-    crate::barriers::card_copy_before(list, gpu_written, &buffer, false);
+    crate::barriers::card_copy_before(list, Some(copy_source), &buffer, false);
     // SAFETY: the validated source range and the dedicated destination are kept by the list.
     unsafe { list.list.CopyBufferRegion(&buffer, 0, source.resource, source.offset, size) };
-    crate::barriers::card_copy_after(list, gpu_written, &buffer);
+    crate::barriers::card_copy_after(list, Some(copy_source), &buffer);
     list.mark_work();
     list.keep(source.resource);
     list.keep(&buffer);
@@ -1682,6 +1674,10 @@ mod tests {
     #[test]
     fn rrraw_gpu_water_bias_uses_a_dedicated_snapshot() {
         let host = crate::host::host().unwrap();
+        // The host's setup asks for DISABLE_BACKGROUND_WORK, which the runtime
+        // refuses without Developer Mode and the debug layer reports as an
+        // error. This test checks only the calls it makes itself.
+        let _ = host.log_messages();
         let list = host.new_list().unwrap();
         let size = surfaces::BIAS_BYTES as u64;
         let source = hit::make_buffer(
@@ -1694,17 +1690,15 @@ mod tests {
             mapped.add(bias_at as usize).cast::<u32>().write_unaligned(0.375f32.to_bits());
             list.list.CopyBufferRegion(&source, 0, &upload, 0, size);
         }
-        // The source has no UAV access, so its filler (this copy) makes it
-        // readable: the snapshot names no barrier on it.
-        crate::barriers::record_buffers(&list, &[crate::barriers::Buffer::whole(
-            [crate::barriers::SYNC_COPY, crate::barriers::SYNC_COPY],
-            [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COPY_SOURCE],
-            &source,
-        )]);
         let snapshot = snapshot_water_bias(&list, energy::BufferSlice {
             resource: &source, offset: 0, size: size as u32,
         }).unwrap();
         assert_ne!(snapshot, source);
+        assert_eq!(
+            host.log_messages(),
+            None,
+            "the snapshot's barriers broke a D3D12 rule"
+        );
         let readback = hit::make_buffer(
             &host.device, 4, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE,
             D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1716,8 +1710,19 @@ mod tests {
         );
         crate::barriers::record_buffers(&list, &[barrier]);
         unsafe { list.list.CopyBufferRegion(&readback, 0, &snapshot, bias_at, 4) };
+        assert_eq!(host.log_messages(), None, "the read-back copy broke a D3D12 rule");
         list.close();
+        assert_eq!(
+            host.log_messages(),
+            None,
+            "closing the list broke a D3D12 rule"
+        );
         host.wait_for_t4_test(&[&list]);
+        assert_eq!(
+            host.log_messages(),
+            None,
+            "executing the list broke a D3D12 rule"
+        );
         let mut mapped = std::ptr::null_mut();
         unsafe {
             readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 4 }), Some(&mut mapped)).unwrap();

@@ -479,7 +479,7 @@ pub struct LaunchPlan {
     slot: Option<frontier::LaunchSlot>,
     _lock: fs::File,
     #[cfg(windows)]
-    _mutex: std::os::windows::io::OwnedHandle,
+    _mutex: win::LaunchMutex,
 }
 
 #[test]
@@ -1395,13 +1395,61 @@ mod win {
         Win32::{Foundation::*, System::Threading::*},
         core::{HSTRING, PWSTR, w},
     };
-    pub fn mutex() -> Result<OwnedHandle> {
+    /// The session's launch mutex, held while a launch plan lives.
+    pub struct LaunchMutex {
+        _handle: OwnedHandle,
+        /// The mutex is one per logon session: tests of one process take turns
+        /// at it, or the second one is refused as another launch. Dropped after
+        /// the handle.
+        #[cfg(test)]
+        _turn: Turn,
+    }
+    /// A test build's turn at the session mutex: one thread holds it at a time.
+    #[cfg(test)]
+    struct Turn;
+    /// The thread that holds the turn, and the others waiting for it.
+    #[cfg(test)]
+    static TURN: (
+        std::sync::Mutex<Option<std::thread::ThreadId>>,
+        std::sync::Condvar,
+    ) = (std::sync::Mutex::new(None), std::sync::Condvar::new());
+    #[cfg(test)]
+    impl Turn {
+        /// Waits for the turn: tests of one process share the session mutex,
+        /// so they queue where a second launcher process would be refused. A
+        /// thread that already holds the turn is refused at once, as a second
+        /// launch is in production: waiting would be waiting for itself.
+        fn take() -> Result<Self> {
+            let me = std::thread::current().id();
+            let mut holder = TURN.0.lock().unwrap_or_else(|e| e.into_inner());
+            ensure!(*holder != Some(me), "another launch in progress");
+            while holder.is_some() {
+                holder = TURN.1.wait(holder).unwrap_or_else(|e| e.into_inner());
+            }
+            *holder = Some(me);
+            Ok(Self)
+        }
+    }
+    #[cfg(test)]
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            *TURN.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            TURN.1.notify_one();
+        }
+    }
+    pub fn mutex() -> Result<LaunchMutex> {
+        #[cfg(test)]
+        let turn = Turn::take()?;
         unsafe {
             let m = CreateMutexW(None, false, w!("Local\\larp-start"))?;
             let last = GetLastError();
             let guard = OwnedHandle::from_raw_handle(m.0);
             ensure!(last != ERROR_ALREADY_EXISTS, "another launch in progress");
-            Ok(guard)
+            Ok(LaunchMutex {
+                _handle: guard,
+                #[cfg(test)]
+                _turn: turn,
+            })
         }
     }
     struct List(LPPROC_THREAD_ATTRIBUTE_LIST);
@@ -1898,4 +1946,44 @@ fn clean_launch_and_reshade_vise_env_plumbing() -> Result<()> {
     );
     assert!(!clean_plan.vars.contains_key("VISE_MENU_OVERLAY"));
     Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn a_second_launch_mutex_on_one_thread_is_refused_and_other_threads_take_their_turn() {
+    use std::{sync::mpsc, time::Duration};
+    let (again_tx, again) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let owner = std::thread::spawn(move || {
+        let first = win::mutex().expect("the first launch mutex");
+        // Production refuses a second launch at once; a test build must not
+        // wait for its own turn.
+        again_tx
+            .send(win::mutex().map(|_| ()).map_err(|e| e.to_string()))
+            .expect("report the second attempt");
+        let _ = released.recv();
+        drop(first);
+    });
+    // A hang here is the second attempt waiting on its own thread's turn.
+    let second = again
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the second launch mutex on the owning thread waited instead of failing");
+    assert_eq!(second.unwrap_err(), "another launch in progress");
+
+    let (other_tx, other) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let _ = other_tx.send(win::mutex().map(|_| ()).map_err(|e| e.to_string()));
+    });
+    assert!(
+        other.recv_timeout(Duration::from_millis(300)).is_err(),
+        "another thread took the mutex while the first still held it"
+    );
+    release.send(()).expect("release the first mutex");
+    assert_eq!(
+        other.recv_timeout(Duration::from_secs(5)),
+        Ok(Ok(())),
+        "another thread did not get the mutex after the first was released"
+    );
+    owner.join().expect("owner thread");
+    waiter.join().expect("waiting thread");
 }

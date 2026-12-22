@@ -5178,6 +5178,9 @@ mod rr_tests {
 
     #[test]
     fn rr_preset_parsing_and_fallback_when_ngx_unavailable() {
+        // `rr_denoising` reads the G-buffer watch flag, which tests that turn
+        // it on hold this lock for.
+        let _watch = crate::gbuffer::WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(parse_rr_preset("default"), Some(0));
         assert_eq!(parse_rr_preset("auto"), Some(0));
         assert_eq!(parse_rr_preset("D"), Some(4));

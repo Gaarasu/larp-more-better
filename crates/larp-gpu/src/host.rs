@@ -29484,6 +29484,19 @@ fn deferred_fill_prefetch_128_frame_readback_canary() {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
+    // The fast-read count below is process-wide, and a presenting meter of
+    // another test takes it every second (`crate::w4::line`): count alone.
+    const CHILD: &str = "LARP_TEST_DEFERRED_FILL_CANARY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = "host::deferred_fill_prefetch_128_frame_readback_canary";
+        let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", name, "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .expect("deferred fill canary child");
+        assert!(status.success(), "deferred fill canary child: {status}");
+        return;
+    }
     let Some(host) = host() else {
         eprintln!("skip: no D3D12 device");
         return;

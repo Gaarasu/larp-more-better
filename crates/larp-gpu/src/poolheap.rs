@@ -2566,6 +2566,10 @@ mod tiled_hardware_tests {
         }
         larp_core::logging::init();
         let host = crate::host::host().expect("D3D12 device");
+        // The host's setup asks for DISABLE_BACKGROUND_WORK, which the runtime
+        // refuses without Developer Mode and the debug layer reports as an error.
+        // This test checks only the calls it makes itself.
+        let _ = host.log_messages();
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
         unsafe {
             host.device.CheckFeatureSupport(

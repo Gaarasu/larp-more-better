@@ -1203,6 +1203,10 @@ mod hw_tests {
     fn check(debug: bool) {
         larp_core::logging::init();
         let host = crate::host::host().expect("D3D12 device");
+        // The host's setup asks for DISABLE_BACKGROUND_WORK, which the runtime
+        // refuses without Developer Mode and the debug layer reports as an error.
+        // This test checks only the calls it makes itself.
+        let _ = host.log_messages();
         let device = host.device10().expect("ID3D12Device10");
         if debug {
             assert!(host.debug_layer(), "the GBV run needs the D3D12 debug layer (LARP_D3D12_DEBUG=1)");

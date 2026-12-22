@@ -3363,8 +3363,7 @@ vignette = true
     }
 
     #[test]
-    fn async_writer_backs_off_on_persistent_error_and_recovers_on_success() {
-        // Production backoff schedule doubles from 2s up to 30s.
+    fn async_writer_error_backoff_doubles_from_2s_up_to_30s() {
         assert_eq!(
             error_backoff_delay(1, ASYNC_ERROR_BACKOFF_INITIAL, ASYNC_ERROR_BACKOFF_MAX),
             Duration::from_secs(2)
@@ -3389,7 +3388,45 @@ vignette = true
             error_backoff_delay(9, ASYNC_ERROR_BACKOFF_INITIAL, ASYNC_ERROR_BACKOFF_MAX),
             Duration::from_secs(30)
         );
+    }
 
+    /// The writer's backoff on fixed times: each failure doubles the wait, a
+    /// warning comes on the first failure and then only once a wait has run
+    /// out, and the next attempt is never earlier than the wait.
+    #[test]
+    fn async_write_errors_double_the_wait_and_warn_only_after_it_ran_out() {
+        let writer = AsyncWriter { state: Mutex::new(HashMap::new()), cv: Condvar::new() };
+        let path = PathBuf::from("mock-readonly-lmb.toml");
+        let t0 = Instant::now();
+        let mut slot = new_slot(LmbDocument::new(), t0);
+        slot.dirty = true;
+        writer.state.lock().unwrap().insert(path.clone(), slot);
+        let (initial, max) = (Duration::from_secs(2), Duration::from_secs(30));
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        // (when it fails, failures so far, wait, warned)
+        for (now, failures, wait, warned) in [
+            (0, 1, 2, true),   // the first failure warns
+            (1, 2, 4, false),  // inside the 2 s wait: no warning
+            (5, 3, 8, true),   // the 4 s wait (until 5) ran out
+            (6, 4, 16, false), // inside the 8 s wait
+            (30, 5, 30, true), // past it; the wait stops at 30 s
+        ] {
+            let got = record_async_write_error(&writer, &path, at(now), initial, max).unwrap();
+            assert_eq!(got, (failures, Duration::from_secs(wait), warned), "failure at {now} s");
+            let guard = writer.state.lock().unwrap();
+            let slot = &guard[&path];
+            assert_eq!(slot.backoff_until, Some(at(now + wait)));
+            assert!(slot.deadline >= at(now + wait));
+        }
+        writer.state.lock().unwrap().get_mut(&path).unwrap().dirty = false;
+        assert_eq!(record_async_write_error(&writer, &path, at(60), initial, max), None, "a clean slot");
+    }
+
+    // With a 10 s backoff, one failed attempt leaves the next one 10 s away:
+    // the checks below hold however long the test thread oversleeps, short
+    // of 10 s.
+    #[test]
+    fn async_writer_backs_off_on_persistent_error_and_recovers_on_success() {
         let writer = Arc::new(AsyncWriter {
             state: Mutex::new(HashMap::new()),
             cv: Condvar::new(),
@@ -3429,8 +3466,8 @@ vignette = true
             async_writer_loop_with(
                 &bg_writer,
                 Some(&bg_stop),
-                Duration::from_millis(60),
-                Duration::from_millis(240),
+                Duration::from_secs(10),
+                Duration::from_secs(10),
                 move |_p, _bytes| {
                     bg_attempts.fetch_add(1, Ordering::Relaxed);
                     if bg_allow.load(Ordering::Acquire) {
@@ -3448,19 +3485,15 @@ vignette = true
             );
         });
 
-        // Over ~220ms with 60ms -> 120ms -> 240ms backoff, persistent failure must only
-        // attempt ~2-3 times (never hot-spin hundreds/thousands of times).
-        std::thread::sleep(Duration::from_millis(220));
-        let count_during_failure = attempts.load(Ordering::Relaxed);
-        let warns_during_failure = warns.load(Ordering::Relaxed);
-        assert!(
-            (1..=4).contains(&count_during_failure),
-            "expected exponential backoff (1..=4 attempts), got {count_during_failure}"
-        );
-        assert!(
-            (1..=count_during_failure).contains(&warns_during_failure),
-            "expected warnings on first failure and post-backoff only, got {warns_during_failure}"
-        );
+        // The first attempt is due at once; then nothing for 10 s, so a loop
+        // that spun on the failure would show more than one attempt here.
+        let began = Instant::now();
+        while attempts.load(Ordering::Relaxed) == 0 && began.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1, "one attempt, then the backoff");
+        assert_eq!(warns.load(Ordering::Relaxed), 1, "one warning for the first failure");
         // Slot stays dirty so a final sync flush on exit can still make one last attempt.
         {
             let guard = writer.state.lock().unwrap();

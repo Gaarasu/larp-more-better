@@ -1617,6 +1617,14 @@ mod tests {
             let made = counters().promoted_copies;
             touch_b(at + offset);
             assert!(SPAN_TABLE.demoted(gate));
+            // Windows' GetWriteWatch counts the first read of a committed page that was never
+            // touched as a write (Windows 11 build 26100: reading 799 such pages reported 799).
+            // Read each page once here, or the first copy's own reads count as writes at the
+            // second ask.
+            for page in (at..at + size).step_by(4096) {
+                // SAFETY: the promotion committed the whole range read-write.
+                unsafe { std::ptr::read_volatile(page as *const u8) };
+            }
             for (from, len) in [(at + 0x100, 0), (at, size), (at + offset, size - offset)] {
                 let copy = crate::shadow::find(from, len).expect("a copy of the promoted range");
                 assert_eq!(copy.span(), (at, size));

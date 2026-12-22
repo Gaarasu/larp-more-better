@@ -320,6 +320,42 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Makes a link at `path` to the directory `target`: a junction, or a
+    /// symbolic link. Windows lets any account make a junction, but a symbolic
+    /// link only with the right to (OS error 1314 otherwise); `false` when the
+    /// link could not be made that way, with the case reported as not run.
+    fn link_dir(junction: bool, target: &Path, path: &Path) -> Result<bool> {
+        #[cfg(windows)]
+        {
+            if junction {
+                let output = std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .arg(path)
+                    .arg(target)
+                    .output()?;
+                ensure!(output.status.success(), "{output:?}");
+                return Ok(true);
+            }
+            match std::os::windows::fs::symlink_dir(target, path) {
+                Ok(()) => Ok(true),
+                Err(e) if e.raw_os_error() == Some(1314) => {
+                    eprintln!(
+                        "not run: no right to create a symbolic link (OS error 1314); the junction case ran"
+                    );
+                    Ok(false)
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        #[cfg(unix)]
+        {
+            if junction {
+                return Ok(false);
+            }
+            std::os::unix::fs::symlink(target, path)?;
+            Ok(true)
+        }
+    }
     fn install(root: &Path) -> Result<AppState> {
         let mut a = smoke::fixture(root, None, root.join("art"))?;
         let r = a.release.as_mut().unwrap();
@@ -400,41 +436,56 @@ mod tests {
     }
     #[test]
     fn top_level_nested_and_active_links_are_refused() -> Result<()> {
-        #[cfg(unix)]
-        use std::os::unix::fs::symlink as link;
-        #[cfg(windows)]
-        use std::os::windows::fs::symlink_dir as link;
         for location in [OLD, "cache-w5-experimental/nested", CURRENT] {
-            let d = tempfile::tempdir()?;
-            let root = d.path();
-            let mut a = install(root)?;
-            let path = root.join(location);
-            if path.exists() {
-                fs::rename(&path, root.join("original"))?;
+            for junction in [true, false] {
+                let d = tempfile::tempdir()?;
+                let root = d.path();
+                let mut a = install(root)?;
+                // One component at a time: `mklink` reads a `/` in a path as a switch.
+                let path = location
+                    .split('/')
+                    .fold(root.to_path_buf(), |path, part| path.join(part));
+                if path.exists() {
+                    fs::rename(&path, root.join("original"))?;
+                }
+                let target = root.join("sibling");
+                fs::create_dir(&target)?;
+                fs::write(target.join("keep"), "safe")?;
+                if !link_dir(junction, &target, &path)? {
+                    continue;
+                }
+                assert!(
+                    size(root, &AtomicBool::new(false)).is_err(),
+                    "{location} (junction {junction})"
+                );
+                assert!(
+                    remove(root, 110, || Ok(a.release.take().unwrap())).is_err(),
+                    "{location} (junction {junction})"
+                );
+                assert_eq!(fs::read(target.join("keep"))?, b"safe");
             }
-            let target = root.join("sibling");
-            fs::create_dir(&target)?;
-            fs::write(target.join("keep"), "safe")?;
-            link(&target, &path)?;
-            assert!(size(root, &AtomicBool::new(false)).is_err());
-            assert!(remove(root, 110, || Ok(a.release.take().unwrap())).is_err());
-            assert_eq!(fs::read(target.join("keep"))?, b"safe");
         }
         Ok(())
     }
     #[test]
     fn root_link_and_non_directory_refused() -> Result<()> {
-        #[cfg(unix)]
-        use std::os::unix::fs::symlink as link;
-        #[cfg(windows)]
-        use std::os::windows::fs::symlink_dir as link;
         let d = tempfile::tempdir()?;
         let root = d.path().join("install");
         fs::create_dir(&root)?;
         let mut app = install(&root)?;
-        let alias = d.path().join("alias");
-        link(&root, &alias)?;
-        assert!(size(&alias, &AtomicBool::new(false)).is_err());
+        for junction in [true, false] {
+            let alias = d.path().join(if junction {
+                "alias-junction"
+            } else {
+                "alias-link"
+            });
+            if link_dir(junction, &root, &alias)? {
+                assert!(
+                    size(&alias, &AtomicBool::new(false)).is_err(),
+                    "junction {junction}"
+                );
+            }
+        }
         fs::rename(root.join(OLD), root.join("original"))?;
         fs::write(root.join(OLD), b"unexpected")?;
         assert!(remove(&root, 10, || Ok(app.release.take().unwrap())).is_err());

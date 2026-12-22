@@ -1056,7 +1056,7 @@ mod prompt_style_tests {
     }
 }
 
-pub(crate) const MENU_VARS: [(&str, &str, fn(&str) -> Option<&'static str>); 17] = [
+pub(crate) const MENU_VARS: [(&str, &str, fn(&str) -> Option<&'static str>); 16] = [
     ("controls", "LARP_CONTROLS", |v| match v {
         "mnk" => Some("mnk"),
         "pad" => Some("pad"),
@@ -1077,12 +1077,6 @@ pub(crate) const MENU_VARS: [(&str, &str, fn(&str) -> Option<&'static str>); 17]
     ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| match v {
         "1" => Some("1"),
         "0" => Some("0"),
-        _ => None,
-    }),
-    ("fg_camera", "LARP_FG_CAMERA", |v| match v {
-        "projection" => Some("projection"),
-        "synced" => Some("synced"),
-        "real" => Some("real"),
         _ => None,
     }),
     ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
@@ -1156,7 +1150,7 @@ fn saved_switch(value: &str) -> Option<&'static str> {
     match value { "0" => Some("0"), "1" => Some("1"), _ => None }
 }
 
-const SHEET_VARS: [(&str, &str, fn(&str) -> Option<&'static str>); 9] = [
+const SHEET_VARS: [(&str, &str, fn(&str) -> Option<&'static str>); 10] = [
     ("vsync", "LARP_VSYNC", saved_switch),
     ("vignette", "LARP_VIGNETTE", saved_switch),
     ("ds_haptics", "LARP_DS_HAPTICS", saved_switch),
@@ -1173,6 +1167,12 @@ const SHEET_VARS: [(&str, &str, fn(&str) -> Option<&'static str>); 9] = [
     }),
     ("frame_warp", "LARP_FRAME_WARP", |v| (v == "on").then_some("on")),
     ("dlss_nr", "LARP_DLSS_NR", |v| (v == "1").then_some("1")),
+    ("fg_camera", "LARP_FG_CAMERA", |v| match v {
+        "projection" => Some("projection"),
+        "synced" => Some("synced"),
+        "real" => Some("real"),
+        _ => None,
+    }),
 ];
 
 /// The start options chosen in the settings menu (its own file beside the
@@ -1587,6 +1587,7 @@ mod menu_choice_tests {
             ("prompts", &["steam", "keys", "xbox", "playstation"]),
             ("vsync", &["0", "1"]), ("ds_haptics", &["0", "1"]),
             ("rt_gi_ultra", &["0", "1"]), ("vignette", &["0", "1"]),
+            ("fg_camera", &["projection", "synced", "real"]),
         ] {
             let (_, _, decode) = super::MENU_VARS.into_iter().chain(super::SHEET_VARS)
                 .find(|(name, ..)| *name == key).unwrap();

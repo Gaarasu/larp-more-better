@@ -169,6 +169,7 @@ mod abi_tests {
     }
 
     #[test]
+    #[ignore = "requires the title's shader corpus (LARP_CORPUS_DXBC_DIR, or shader-db/corpus-full-26k above the working directory)"]
     fn rr_raw_siblings_match_the_stock_abi_for_every_keep_mask() {
         as_the_shipping_host();
         let mut compared = Vec::new();

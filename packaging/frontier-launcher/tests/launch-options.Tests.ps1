@@ -1610,8 +1610,9 @@ try {
         Assert-Equal $null $defaults.LARP_LIGHTING_SPLIT_4WAY
         Assert-Equal $null $defaults.LARP_LIGHTING_SPLIT
         Assert-Equal $null $defaults.LARP_LIGHTING_SPLIT_3WAY
-        $shell = Read-TestRuntime 65536 -Inherited @{ LARP_LIGHTING_SPLIT = '1'; LARP_LIGHTING_SPLIT_4WAY = '1' }
+        $shell = Read-TestRuntime 65536 -Inherited @{ LARP_LIGHTING_SPLIT = '1'; LARP_LIGHTING_SPLIT_3WAY = '0'; LARP_LIGHTING_SPLIT_4WAY = '1' }
         Assert-Equal '1' $shell.LARP_LIGHTING_SPLIT
+        Assert-Equal '0' $shell.LARP_LIGHTING_SPLIT_3WAY
         Assert-Equal '1' $shell.LARP_LIGHTING_SPLIT_4WAY
         $ini = Read-TestRuntime 65536 -Inherited @{ LARP_LIGHTING_SPLIT_4WAY = '1' } -EnvLines 'LARP_LIGHTING_SPLIT_4WAY = 0'
         Assert-Equal '0' $ini.LARP_LIGHTING_SPLIT_4WAY

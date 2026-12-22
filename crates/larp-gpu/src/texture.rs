@@ -765,7 +765,8 @@ mod alias_refresh_tests {
         let pitch = footprint.Footprint.RowPitch as usize;
         let width = footprint.Footprint.Width as usize;
         let height = footprint.Footprint.Height as usize;
-        let range = D3D12_RANGE { Begin: 0, End: footprint.Offset as usize + pitch * height };
+        // The last row ends at its last texel, not at the pitch: the buffer is no longer.
+        let range = D3D12_RANGE { Begin: 0, End: footprint.Offset as usize + pitch * (height - 1) + width * 4 };
         // SAFETY: readback buffer after completed execute.
         unsafe {
             buffer.Map(0, Some(&range), Some(&mut ptr)).expect("map readback");

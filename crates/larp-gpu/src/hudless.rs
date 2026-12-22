@@ -858,7 +858,9 @@ mod tests {
             let mut ptr = null_mut();
             let pitch = footprint.Footprint.RowPitch as usize;
             let rows = footprint.Footprint.Height as usize;
-            let range = D3D12_RANGE { Begin: 0, End: footprint.Offset as usize + pitch * rows };
+            // The last row ends at its last texel, not at the pitch: the buffer is no longer.
+            let width = footprint.Footprint.Width as usize;
+            let range = D3D12_RANGE { Begin: 0, End: footprint.Offset as usize + pitch * (rows - 1) + width * 4 };
             unsafe { buffer.Map(0, Some(&range), Some(&mut ptr)) }.expect("map read back");
             let mut words = Vec::new();
             for y in 0..rows {

@@ -1,4 +1,4 @@
-//! Native GB202 D3D12 hardware equivalence + GBV validation test for
+//! Hardware D3D12 equivalence + GBV validation test for
 //! pure-native zero-GS `TOPO(19)` (`rect_list_ms` and `rect_expand_vs`) vs
 //! `rect_list_gs` (`RectMode::GeometryShader`).
 
@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4,
+    CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::{Interface, s};
@@ -113,8 +113,8 @@ fn make_behind_camera_rect(x0: f32, y0: f32, x1: f32, y1: f32) -> [SynthVertex; 
     r
 }
 
-fn blackwell_agility_gbv_device() -> (ID3D12Device, bool, bool, &'static str) {
-    // SAFETY: loads Agility SDK 1.620.2 (`.\D3D12\`) with Debug Layer + GBV on GB202.
+fn hardware_agility_gbv_device() -> (ID3D12Device, bool, bool, &'static str) {
+    // SAFETY: loads Agility SDK 1.620.2 (`.\D3D12\`) with Debug Layer + GBV.
     unsafe {
         let dxgi: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
         let mut i = 0;
@@ -124,12 +124,9 @@ fn blackwell_agility_gbv_device() -> (ID3D12Device, bool, bool, &'static str) {
             let name = String::from_utf16_lossy(&desc.Description)
                 .trim_end_matches('\0')
                 .to_owned();
-            if desc.VendorId == 0x10de
-                && ((name.contains("RTX PRO 6000") && name.contains("Blackwell"))
-                    || (name.contains("NVIDIA GeForce RTX 5090") && !name.contains("Laptop")))
-            {
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
                 println!(
-                    "GB202 adapter: {name} ({:04x}:{:04x})",
+                    "hardware adapter: {name} ({:04x}:{:04x})",
                     desc.VendorId, desc.DeviceId
                 );
                 let mut config: Option<ID3D12SDKConfiguration1> = None;
@@ -158,7 +155,7 @@ fn blackwell_agility_gbv_device() -> (ID3D12Device, bool, bool, &'static str) {
                     let mut device: Option<ID3D12Device> = None;
                     factory
                         .CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
-                        .expect("Agility 1.620.2 CreateDevice on GB202");
+                        .expect("Agility 1.620.2 CreateDevice");
                     return (device.unwrap(), debug_on, gbv_on, "agility-1.620.2");
                 }
                 let mut debug: Option<ID3D12Debug> = None;
@@ -182,7 +179,7 @@ fn blackwell_agility_gbv_device() -> (ID3D12Device, bool, bool, &'static str) {
             }
         }
     }
-    panic!("GB202 hardware test requires NVIDIA RTX PRO 6000 Blackwell or NVIDIA GeForce RTX 5090");
+    panic!("no hardware D3D12 adapter");
 }
 
 fn drain_info_queue(device: &ID3D12Device, context: &str) -> (bool, usize) {
@@ -495,7 +492,7 @@ impl Drop for GpuRunner {
 
 impl GpuRunner {
     fn new(device: ID3D12Device) -> Self {
-        // SAFETY: valid live GB202 D3D12Device.
+        // SAFETY: valid live D3D12Device.
         unsafe {
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -748,13 +745,13 @@ fn read_dxil(dir: &Path, name: &str) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "requires a native GB202 D3D12 adapter and LARP_RECT_HW_DXIL_DIR"]
-fn gb202_zero_gs_rect_pixel_exact_and_gbv_clean() {
+#[ignore = "requires a hardware D3D12 adapter with mesh shaders and LARP_RECT_HW_DXIL_DIR"]
+fn zero_gs_rect_pixel_exact_and_gbv_clean() {
     let dir = PathBuf::from(
         std::env::var("LARP_RECT_HW_DXIL_DIR")
             .unwrap_or_else(|_| r"C:\larp-ci\v072-zerogs\fixtures".to_string()),
     );
-    let (device, debug_on, gbv_on, route) = blackwell_agility_gbv_device();
+    let (device, debug_on, gbv_on, route) = hardware_agility_gbv_device();
     let info_queue_active = device.cast::<ID3D12InfoQueue>().is_ok();
     println!("D3D12 route={route} debug={debug_on} gbv={gbv_on} info_queue={info_queue_active}");
     if std::env::var("LARP_REQUIRE_GBV").ok().as_deref() == Some("1") {
@@ -781,7 +778,7 @@ fn gb202_zero_gs_rect_pixel_exact_and_gbv_clean() {
             .unwrap();
     }
     println!(
-        "GB202 WaveLaneCount=[{}, {}] MeshShaderTier={:?}",
+        "WaveLaneCount=[{}, {}] MeshShaderTier={:?}",
         o1.WaveLaneCountMin, o1.WaveLaneCountMax, o7.MeshShaderTier
     );
     assert!(o1.WaveLaneCountMin >= 32);
@@ -1286,19 +1283,19 @@ fn gb202_zero_gs_rect_pixel_exact_and_gbv_clean() {
 
     let (_, final_bad) = drain_info_queue(&device, "final");
     assert_eq!(final_bad, 0, "final D3D12 InfoQueue check must have 0 warnings/errors");
-    println!("ALL 9 GB202 ZERO-GS HARDWARE EQUIVALENCE TESTS PASSED: 0 PIXEL DIFFS, 0 GBV WARNINGS!");
+    println!("ALL 9 ZERO-GS HARDWARE EQUIVALENCE TESTS PASSED: 0 PIXEL DIFFS, 0 GBV WARNINGS!");
 }
 
 
 #[test]
-#[ignore = "requires a native GB202 D3D12 adapter (validates space4 tight slot bounds + CopyDescriptors under GBV)"]
-fn gb202_space4_tight_slots_and_cpu_copy_gbv_clean() {
+#[ignore = "requires a hardware D3D12 adapter (validates space4 tight slot bounds + CopyDescriptors under GBV)"]
+fn space4_tight_slots_and_cpu_copy_gbv_clean() {
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     use windows::core::s;
 
-    let (device, debug_on, gbv_on, route) = blackwell_agility_gbv_device();
-    println!("space4 GB202 route={route} debug={debug_on} gbv={gbv_on}");
+    let (device, debug_on, gbv_on, route) = hardware_agility_gbv_device();
+    println!("space4 route={route} debug={debug_on} gbv={gbv_on}");
     if std::env::var("LARP_REQUIRE_GBV").ok().as_deref() == Some("1") {
         assert!(debug_on && gbv_on, "D3D12 Debug Layer + GBV required by LARP_REQUIRE_GBV=1");
     }
@@ -1592,13 +1589,13 @@ fn gb202_space4_tight_slots_and_cpu_copy_gbv_clean() {
     assert_eq!(p2_1, 100 ^ 23, "space4 mixed t0(100) ^ t2(23)");
     let (_, bad) = drain_info_queue(&device, "space4_tight_slots_gbv");
     assert_eq!(bad, 0, "space4 tight slots + batched CopyDescriptors must produce 0 GBV warnings/errors");
-    println!("GB202 SPACE4 TIGHT-SLOT + CPU-COPY GBV TEST PASSED: 0 ERRORS, 0 GBV WARNINGS!");
+    println!("SPACE4 TIGHT-SLOT + CPU-COPY GBV TEST PASSED: 0 ERRORS, 0 GBV WARNINGS!");
 }
 
 
 #[test]
-#[ignore = "requires a native GB202 D3D12 adapter (validates PS space4 64-SRV + PS_S2 canonical root + CPU-copy under GBV)"]
-fn gb202_ps_space4_tight_slots_and_cpu_copy_gbv_clean() {
+#[ignore = "requires a hardware D3D12 adapter (validates PS space4 64-SRV + PS_S2 canonical root + CPU-copy under GBV)"]
+fn ps_space4_tight_slots_and_cpu_copy_gbv_clean() {
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
     use windows::Win32::Graphics::Dxgi::Common::{
@@ -1606,8 +1603,8 @@ fn gb202_ps_space4_tight_slots_and_cpu_copy_gbv_clean() {
     };
     use windows::core::s;
 
-    let (device, debug_on, gbv_on, route) = blackwell_agility_gbv_device();
-    println!("ps_space4 GB202 route={route} debug={debug_on} gbv={gbv_on}");
+    let (device, debug_on, gbv_on, route) = hardware_agility_gbv_device();
+    println!("ps_space4 route={route} debug={debug_on} gbv={gbv_on}");
     if std::env::var("LARP_REQUIRE_GBV").ok().as_deref() == Some("1") {
         assert!(debug_on && gbv_on, "D3D12 Debug Layer + GBV required by LARP_REQUIRE_GBV=1");
     }
@@ -1975,5 +1972,5 @@ fn gb202_ps_space4_tight_slots_and_cpu_copy_gbv_clean() {
     assert_eq!(got, expected, "PS space4 48-SRV (with null t13) + 4 PS_S2 CBVs must sum bit-exact");
     let (_, bad) = drain_info_queue(&device, "ps_space4_tight_slots_gbv");
     assert_eq!(bad, 0, "PS space4 tight slots + PS_S2 + batched CopyDescriptors must produce 0 GBV warnings/errors");
-    println!("GB202 PS SPACE4 TIGHT-SLOT + PS_S2 + CPU-COPY GBV TEST PASSED: 0 ERRORS, 0 GBV WARNINGS!");
+    println!("PS SPACE4 TIGHT-SLOT + PS_S2 + CPU-COPY GBV TEST PASSED: 0 ERRORS, 0 GBV WARNINGS!");
 }

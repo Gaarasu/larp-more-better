@@ -10945,13 +10945,20 @@ mod live_parts_tests {
         if super::tl_refit_every().is_none() {
             assert!(std::env::var_os(CHILD).is_none(), "LARP_RT_TL_REFIT=1 left the refits off");
             let name = "rt::live_parts_tests::a_discarded_recording_removes_only_its_own_refits_and_pending_tokens";
-            let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
                 .args(["--exact", name, "--test-threads=1", "--nocapture"])
                 .env(CHILD, "1")
                 .env("LARP_RT_TL_REFIT", "1")
-                .status()
+                .output()
                 .expect("refit cancel test child");
-            assert!(status.success(), "refit cancel test child: {status}");
+            // A name that no longer matches runs nothing and still exits 0.
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "refit cancel test child: {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
             return;
         }
 

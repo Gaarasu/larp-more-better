@@ -597,12 +597,19 @@ mod tests {
         const CHILD: &str = "LARP_TEST_ALLOCATOR_THREAD_END_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let name = "allocators::tests::a_thread_that_ends_holding_allocators_logs_nothing_from_its_destructor";
-            let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
                 .args(["--exact", name, "--test-threads=1", "--nocapture"])
                 .env(CHILD, "1")
-                .status()
+                .output()
                 .expect("allocator thread-end test child");
-            assert!(status.success(), "allocator thread-end test child: {status}");
+            // A name that no longer matches runs nothing and still exits 0.
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "allocator thread-end test child: {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
             return;
         }
         if crate::host::host().is_none() {

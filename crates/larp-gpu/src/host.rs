@@ -29489,12 +29489,19 @@ fn deferred_fill_prefetch_128_frame_readback_canary() {
     const CHILD: &str = "LARP_TEST_DEFERRED_FILL_CANARY_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let name = "host::deferred_fill_prefetch_128_frame_readback_canary";
-        let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
             .args(["--exact", name, "--test-threads=1", "--nocapture"])
             .env(CHILD, "1")
-            .status()
+            .output()
             .expect("deferred fill canary child");
-        assert!(status.success(), "deferred fill canary child: {status}");
+        // A name that no longer matches runs nothing and still exits 0.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "deferred fill canary child: {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         return;
     }
     let Some(host) = host() else {

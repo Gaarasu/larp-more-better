@@ -981,6 +981,9 @@ fn home_quick_pill_toggles_the_beer_rr_combo_for_rtx_owners() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let mut a = app(root)?;
+    // `app` reads this machine's GPU: start from a host that is not RTX.
+    a.hw.vendor = Some(0x1002);
+    a.hw.gpu = Some("AMD Radeon RX 9070 XT".into());
     frame(&mut a)?;
     assert!(!a.hits.iter().any(|hit| hit.node == BEER_RR));
 

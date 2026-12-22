@@ -3112,12 +3112,15 @@ mod tests {
     }
 
     #[test]
-    fn a_huge_sparse_index_is_read_without_reserving_for_its_claimed_size() {
-        let dir = TempDir::new("sparse-index");
+    fn an_index_claiming_256_gib_is_read_without_reserving_for_its_claimed_size() {
+        let dir = TempDir::new("huge-index");
         let path = dir.0.join("blobs.index");
         let file = OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&path).unwrap();
+        // The load stops at the first record, whose CRC does not match, so only the header and
+        // one chunk are on disk. Growing the file to the claimed size would need 256 GiB free
+        // wherever `set_len` does not make a sparse file, as on NTFS.
+        file.set_len(FILE_HEADER_LEN + (INDEX_CHUNK_RECORDS * INDEX_RECORD_LEN) as u64).unwrap();
         let claimed = 256u64 << 30;
-        file.set_len(claimed).unwrap();
         assert!(try_load_index(&file, claimed, claimed).unwrap().is_none());
     }
 

@@ -231,6 +231,32 @@ fn await_start(def: &Setting, pick: Pick) {
     }
 }
 
+/// Held by the tests that use process-wide settings state: the loaded
+/// settings (`load`), the active `lmb.toml` (`lmb_config::set_active_path`),
+/// the inbox and the `LARP_*` variables. Tests run in parallel, so without it
+/// one test reads the files and values another is changing. The active
+/// `lmb.toml` is cleared when the guard is taken and when it is dropped, so a
+/// test never inherits the one an earlier test set.
+#[cfg(test)]
+pub(crate) struct TestGuard {
+    _held: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_guard() -> TestGuard {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    lmb_config::set_active_path(None);
+    TestGuard { _held: held }
+}
+
+#[cfg(test)]
+impl Drop for TestGuard {
+    fn drop(&mut self) {
+        lmb_config::set_active_path(None);
+    }
+}
+
 #[cfg(test)]
 pub(crate) struct MenuProbe(State);
 

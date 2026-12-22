@@ -47,6 +47,7 @@ fn wanted(s: &State, key: &str) -> Option<&'static str> {
 
 #[test]
 fn restored_advanced_rows_use_the_engine_options_and_full_ranges() {
+    let _guard = crate::settings::test_guard();
     use larp_ingame_ui::settings::Rows;
 
     let mut count = 0;
@@ -102,6 +103,7 @@ fn restored_advanced_rows_use_the_engine_options_and_full_ranges() {
 
 #[test]
 fn a_change_is_applied_kept_in_the_files_and_read_back_at_the_next_start() {
+    let _guard = crate::settings::test_guard();
     let path = scratch("round-trip").join("settings.ini");
     let mut s = fresh(path.clone());
     assert_eq!(change(&mut s, SettingId::Refresh, value::FPS_60), Ok(Takes::Now));
@@ -137,6 +139,7 @@ fn a_change_is_applied_kept_in_the_files_and_read_back_at_the_next_start() {
 
 #[test]
 fn ds_ps5_feel_round_trips_registry_f10_and_startup_environment() {
+    let _guard = crate::settings::test_guard();
     use super::super::lmb_config::{LmbDocument, StartupEnv, build_startup_plan, read_menu_values};
     use larp_settings_core::registry::{Backend, PresetScope, SettingId as CoreId, When, setting};
 
@@ -180,6 +183,7 @@ fn ds_ps5_feel_round_trips_registry_f10_and_startup_environment() {
 
 #[test]
 fn going_back_to_a_default_takes_the_key_out_of_the_menu_file() {
+    let _guard = crate::settings::test_guard();
     let path = scratch("default").join("settings.ini");
     let mut s = fresh(path.clone());
     change(&mut s, SettingId::Hdr, value::ON).expect("hdr on");
@@ -190,6 +194,7 @@ fn going_back_to_a_default_takes_the_key_out_of_the_menu_file() {
 
 #[test]
 fn ray_reconstruction_rides_on_dlss_and_is_refused_without_it() {
+    let _guard = crate::settings::test_guard();
     let path = scratch("rr").join("settings.ini");
     let mut s = fresh(path.clone());
     change(&mut s, SettingId::Upscaler, 0).expect("dlss");
@@ -210,6 +215,7 @@ fn ray_reconstruction_rides_on_dlss_and_is_refused_without_it() {
 
 #[test]
 fn an_option_the_environment_fixes_is_refused_and_left_alone() {
+    let _guard = crate::settings::test_guard();
     let path = scratch("env").join("settings.ini");
     let mut s = fresh(path.clone());
     s.store.lock_policy.benchmark = true;
@@ -223,6 +229,7 @@ fn an_option_the_environment_fixes_is_refused_and_left_alone() {
 
 #[test]
 fn an_out_of_range_value_is_refused_and_a_failed_write_is_reported() {
+    let _guard = crate::settings::test_guard();
     let path = scratch("errors").join("settings.ini");
     let mut s = fresh(path);
     assert_eq!(apply(&mut s, SettingId::DlssPreset, 5), Err(HostError::Rejected));
@@ -238,6 +245,7 @@ fn an_out_of_range_value_is_refused_and_a_failed_write_is_reported() {
 
 #[test]
 fn the_streamline_row_keeps_fg_backend_and_leaves_the_frame_generator_alone() {
+    let _guard = crate::settings::test_guard();
     const AUTO: u16 = 0;
     const STREAMLINE: u16 = 2;
     const NGX: u16 = 3;
@@ -263,6 +271,7 @@ fn the_streamline_row_keeps_fg_backend_and_leaves_the_frame_generator_alone() {
 
 #[test]
 fn values_the_sheet_cannot_show_stay_custom_and_layer_defaults_show_at_boot() {
+    let _guard = crate::settings::test_guard();
     let path = scratch("boot").join("settings.ini");
     std::fs::write(&path, "frame_rate = 90\nupscaler_mode = ultra performance\n").expect("settings.ini");
     let boot = boot_from(&fresh(path));
@@ -282,6 +291,7 @@ fn values_the_sheet_cannot_show_stay_custom_and_layer_defaults_show_at_boot() {
 
 #[test]
 fn unset_hud_starts_compact_unless_a_counter_size_was_selected() {
+    let _guard = crate::settings::test_guard();
     use super::inherited_hud;
     assert_eq!(inherited_hud(None), value::HUD_COMPACT);
     for (s, mode) in [
@@ -303,6 +313,7 @@ fn unset_hud_starts_compact_unless_a_counter_size_was_selected() {
 
 #[test]
 fn every_frame_generation_multiplier_has_a_quick_row_and_is_kept() {
+    let _guard = crate::settings::test_guard();
     for (row, text) in ["off", "2x", "3x", "4x", "5x", "6x"].into_iter().enumerate() {
         let shown = u16::try_from(row).expect("row");
         let path = scratch(&format!("fg-boot-{text}")).join("settings.ini");
@@ -319,6 +330,7 @@ fn every_frame_generation_multiplier_has_a_quick_row_and_is_kept() {
 
 #[test]
 fn thirty_and_240_fps_have_rows_and_unlisted_caps_stay_custom() {
+    let _guard = crate::settings::test_guard();
     for (text, shown) in [("frame_rate = 30", Some(value::FPS_30)), ("frame_rate = 40", Some(value::FPS_40)), ("frame_rate = 90", None), ("frame_rate = 240", Some(value::FPS_240))] {
         let path = scratch("caps").join("settings.ini");
         std::fs::write(&path, text).expect("settings.ini");
@@ -332,6 +344,7 @@ fn thirty_and_240_fps_have_rows_and_unlisted_caps_stay_custom() {
 
 #[test]
 fn sl_in_the_environment_reads_as_streamline_and_a_saved_sl_stays_custom() {
+    let _guard = crate::settings::test_guard();
     for env in [" sl ", "SL", "streamline"] {
         let kept = kept_text("fg_backend", Some(Some(env.to_owned())), Some("ngx".to_owned()));
         assert_eq!(kept.as_deref(), Some("streamline"), "LARP_FG_BACKEND={env:?} starts Streamline");
@@ -360,6 +373,7 @@ fn pad_chord_with_env(value: &str) -> (larp_ingame_ui::Settings, bool, Result<Ta
 
 #[test]
 fn the_pad_chord_starts_on_round_trips_live_and_the_environment_overrides_it() {
+    let _guard = crate::settings::test_guard();
     let path = scratch("pad-chord").join("settings.ini");
     let mut s = fresh(path.clone());
     assert_eq!(boot_from(&s).known(SettingId::PadChord), Some(value::ON), "Start and Select open the quick panel by default");
@@ -387,6 +401,7 @@ fn the_pad_chord_starts_on_round_trips_live_and_the_environment_overrides_it() {
 
 #[test]
 fn rows_the_environment_fixes_are_reported_fixed() {
+    let _guard = crate::settings::test_guard();
     let mut s = fresh(scratch("fixed").join("settings.ini"));
     s.store.lock_policy.benchmark = true;
     for id in [SettingId::Refresh, SettingId::Upscaler, SettingId::RayReconstruction] {
@@ -403,6 +418,7 @@ fn rows_the_environment_fixes_are_reported_fixed() {
 
 #[test]
 fn dlss_auto_and_all_four_presets_round_trip_through_menu_style() {
+    let _guard = crate::settings::test_guard();
     let path = scratch("dlss-preset").join("settings.ini");
     let mut s = fresh(path.clone());
     let id = SettingId::DlssPreset;
@@ -431,6 +447,7 @@ fn dlss_auto_and_all_four_presets_round_trip_through_menu_style() {
 
 #[test]
 fn an_unset_upscaler_shows_the_effective_backend_and_a_configured_choice_stays_editable() {
+    let _guard = crate::settings::test_guard();
     use larp_gpu::dlss;
     assert_eq!(upscaler_index(dlss::DLSS), Some(value::UPSCALER_DLSS));
     assert_eq!(upscaler_index(dlss::DLSS_RR), Some(value::UPSCALER_DLSS_RR));
@@ -450,6 +467,7 @@ fn an_unset_upscaler_shows_the_effective_backend_and_a_configured_choice_stays_e
 
 #[test]
 fn a_pending_upscaler_choice_survives_reopening_until_it_is_taken_back() {
+    let _guard = crate::settings::test_guard();
     assert!(!larp_gpu::dlss::live(), "with no frame reset hook the upscaler waits for the next start");
     let mut s = fresh(scratch("pending-upscaler").join("settings.ini"));
     let running = boot_from(&s).known(SettingId::Upscaler);
@@ -465,6 +483,7 @@ fn a_pending_upscaler_choice_survives_reopening_until_it_is_taken_back() {
 
 #[test]
 fn texture_detail_motion_blur_and_the_rr_mode_round_trip_through_settings_ini() {
+    let _guard = crate::settings::test_guard();
     let path = scratch("quick-new").join("settings.ini");
     let mut s = fresh(path.clone());
     let fresh_boot = boot_from(&s);
@@ -502,6 +521,7 @@ fn texture_detail_motion_blur_and_the_rr_mode_round_trip_through_settings_ini() 
 
 #[test]
 fn texture_detail_and_the_rr_mode_fixed_by_the_environment_are_refused() {
+    let _guard = crate::settings::test_guard();
     let path = scratch("quick-env").join("settings.ini");
     let mut s = fresh(path.clone());
     s.store.lock_policy.benchmark = true;
@@ -524,6 +544,7 @@ fn texture_detail_and_the_rr_mode_fixed_by_the_environment_are_refused() {
 
 #[test]
 fn motion_blur_preserves_strength_when_off_and_replaces_a_seeded_scale() {
+    let _guard = crate::settings::test_guard();
     let path = scratch("motion-blur-strength").join("settings.ini");
     std::fs::write(&path, "motion_blur = on\n").unwrap();
     let mut s = fresh(path.clone());
@@ -546,6 +567,7 @@ fn motion_blur_preserves_strength_when_off_and_replaces_a_seeded_scale() {
 
 #[test]
 fn hdr_peak_offers_100_nit_steps_and_keeps_a_custom_peak_until_the_row_is_moved() {
+    let _guard = crate::settings::test_guard();
     let Link::Opt { key, picks } = link(SettingId::HdrPeak) else { panic!("the HDR peak row is a settings option") };
     let stops: Vec<String> = (4..=100).map(|hundreds| (hundreds * 100).to_string()).chain(["display".to_owned()]).collect();
     assert_eq!(picks.to_vec(), stops);
@@ -578,6 +600,7 @@ fn hdr_peak_offers_100_nit_steps_and_keeps_a_custom_peak_until_the_row_is_moved(
 
 #[test]
 fn launcher_values_outside_the_old_lists_still_seed_their_rows() {
+    let _guard = crate::settings::test_guard();
     use super::super::lmb_config::{LmbDocument, set_game_setting, set_menu_value};
     use super::shown;
     let mut doc = LmbDocument::new();
@@ -607,6 +630,7 @@ fn launcher_values_outside_the_old_lists_still_seed_their_rows() {
 
 #[test]
 fn experimental_frame_warp_and_dlss5_persist_in_menu_style_and_normalize_env_aliases() {
+    let _guard = crate::settings::test_guard();
     let path = scratch("exp-warp-nr").join("settings.ini");
     let mut s = fresh(path.clone());
     assert_eq!(boot_from(&s).get(SettingId::FrameWarp), value::OFF);
@@ -643,6 +667,7 @@ fn experimental_frame_warp_and_dlss5_persist_in_menu_style_and_normalize_env_ali
 
 #[test]
 fn dlss5_stays_off_the_quick_panel_while_its_kept_setting_still_round_trips() {
+    let _guard = crate::settings::test_guard();
     use larp_ingame_ui::settings::{Rows, Tab};
     for tab in Tab::ALL {
         for advanced in [false, true] {
@@ -658,6 +683,7 @@ fn dlss5_stays_off_the_quick_panel_while_its_kept_setting_still_round_trips() {
 
 #[test]
 fn v070_2560x1080_preset_m_dlss_rr_paper_white_and_lmb_unlock_semantics() {
+    let _guard = crate::settings::test_guard();
     // 1. 2560x1080 is in the supported resolution whitelist.
     let res = SETTINGS.iter().find(|s| s.key == "resolution").expect("resolution setting");
     assert!(res.choices.iter().any(|c| c.text == "2560x1080"), "2560x1080 missing from SETTINGS");
@@ -716,6 +742,7 @@ fn reloaded(path: &Path, text: &str) -> State {
 
 #[test]
 fn a_sparse_unified_file_shows_quality_and_saved_modes_show_their_rows() {
+    let _guard = crate::settings::test_guard();
     for (lmb, row) in [
         ("", 2),
         ("[graphics]\nupscaler = \"dlss\"\n", 2),
@@ -729,6 +756,7 @@ fn a_sparse_unified_file_shows_quality_and_saved_modes_show_their_rows() {
 
 #[test]
 fn an_unlisted_launcher_fps_cap_shows_custom_and_survives_an_unrelated_f10_edit() {
+    let _guard = crate::settings::test_guard();
     use super::super::lmb_config::{LmbDocument, read_game_settings};
     use super::{apply_pending_lmb_edit, shown, stage_lmb_persist};
     const LMB: &str = "[display]\nframe_rate = 90\n\n[graphics]\nupscaler = \"dlss\"\nupscaler_mode = \"quality\"\n";
@@ -762,6 +790,7 @@ fn an_unlisted_launcher_fps_cap_shows_custom_and_survives_an_unrelated_f10_edit(
 
 #[test]
 fn steam_prompt_aliases_save_the_same_launcher_value_and_startup_flag() {
+    let _guard = crate::settings::test_guard();
     use super::super::lmb_config::{LmbDocument, read_menu_values, set_menu_value, build_startup_plan};
     for text in ["steam", "steamdeck", "sc"] {
         let mut doc = LmbDocument::new();
@@ -775,6 +804,7 @@ fn steam_prompt_aliases_save_the_same_launcher_value_and_startup_flag() {
 
 #[test]
 fn launch_seeds_allow_live_edits_and_only_configured_locks_refuse_them() {
+    let _guard = crate::settings::test_guard();
     const CHILD: &str = "LARP_TEST_R4_LOCKS";
     let vars = [
         ("LARP_RESOLUTION", "3840x2160", SettingId::Resolution, 6),
@@ -831,6 +861,7 @@ fn launch_seeds_allow_live_edits_and_only_configured_locks_refuse_them() {
 
 #[test]
 fn beer_rr_enables_and_saves_dlss_prerequisites_together() {
+    let _guard = crate::settings::test_guard();
     use super::super::lmb_config::{self, LmbDocument};
     use larp_ingame_ui::OverlayHost;
 
@@ -923,6 +954,7 @@ fn beer_rr_enables_and_saves_dlss_prerequisites_together() {
 
 #[test]
 fn clean_boot_has_no_pending_restarts_or_experimental_features() {
+    let _guard = crate::settings::test_guard();
     use larp_ingame_ui::OverlayHost;
 
     const CHILD: &str = "LARP_TEST_R4_CLEAN_BOOT";
@@ -966,6 +998,7 @@ fn clean_boot_has_no_pending_restarts_or_experimental_features() {
 
 #[test]
 fn f10_edits_of_preset_settings_make_a_named_preset_custom_and_other_edits_keep_it() {
+    let _guard = crate::settings::test_guard();
     use larp_settings_core::presets::{BUILTIN_PRESETS, apply_preset, detect_active_preset};
     use larp_settings_core::toml::LmbDoc;
     use super::super::lmb_config::LmbDocument;
@@ -1050,6 +1083,7 @@ fn f10_edits_of_preset_settings_make_a_named_preset_custom_and_other_edits_keep_
 
 #[test]
 fn a_generator_edit_across_the_streamline_proxy_waits_for_the_restart_with_its_multiplier() {
+    let _guard = crate::settings::test_guard();
     use super::super::lmb_config::{self, LmbDocument, StartupEnv};
     use larp_ingame_ui::OverlayHost;
 
@@ -1132,6 +1166,7 @@ fn a_generator_edit_across_the_streamline_proxy_waits_for_the_restart_with_its_m
 
 #[test]
 fn unified_boot_and_sheet_use_the_same_choices_despite_legacy_files() {
+    let _guard = crate::settings::test_guard();
     use super::super::lmb_config::{self, LmbDocument, StartupEnv};
     use larp_ingame_ui::OverlayHost;
     use larp_gpu::overlay::perf::{self, Size};
@@ -1232,6 +1267,7 @@ pad_chord = false
 
 #[test]
 fn aim_vignette_waits_for_restart_in_overlay() {
+    let _guard = crate::settings::test_guard();
     let dir = scratch("aim-vignette");
     let mut s = fresh(dir.join("settings.ini"));
     assert_eq!(super::shown(&s, SettingId::AimVignette), Some(value::ON));
@@ -1246,6 +1282,7 @@ fn aim_vignette_waits_for_restart_in_overlay() {
 
 #[test]
 fn rain_fix_applies_live_and_weather_fix_waits_for_restart_in_overlay() {
+    let _guard = crate::settings::test_guard();
     use super::{shown, timing};
     let prev_rain = super::super::rain_fix_enabled();
     let dir = scratch("weather-rain-overlay");
@@ -1279,6 +1316,7 @@ fn rain_fix_applies_live_and_weather_fix_waits_for_restart_in_overlay() {
 
 #[test]
 fn first_person_fov_applies_live_persists_and_is_never_locked_by_the_launcher() {
+    let _guard = crate::settings::test_guard();
     let dir = scratch("first-person-fov");
     let path = dir.join("settings.ini");
     let mut s = fresh(path.clone());
@@ -1314,6 +1352,7 @@ fn first_person_fov_applies_live_persists_and_is_never_locked_by_the_launcher() 
 
 #[test]
 fn controls_rows_map_every_choice_onto_a_kept_start_value_and_refuse_the_rest() {
+    let _guard = crate::settings::test_guard();
     let rows = [
         SettingId::LookSensitivity,
         SettingId::InvertY,
@@ -1343,6 +1382,7 @@ fn controls_rows_map_every_choice_onto_a_kept_start_value_and_refuse_the_rest() 
 
 #[test]
 fn raw_rows_templates_and_exports_round_trip_through_lmb_toml() {
+    let _guard = crate::settings::test_guard();
     use super::super::lmb_config;
     use larp_ingame_ui::OverlayHost;
     use larp_settings_core::presets::{BUILTIN_PRESETS, Preset, apply_preset, detect_active_preset, export_preset, import_preset};
@@ -1453,6 +1493,7 @@ fn raw_rows_templates_and_exports_round_trip_through_lmb_toml() {
 
 #[test]
 fn f10_sync_interval_reaches_the_live_present_interval() {
+    let _guard = crate::settings::test_guard();
     let _gpu = store::GPU_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let before = larp_gpu::explicit_sync_interval();
     let dir = scratch("sync-interval-live");

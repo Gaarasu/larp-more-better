@@ -2424,8 +2424,6 @@ mod tests {
     use super::*;
     use larp_game::settings::SETTINGS;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
     struct ActiveLmbGuard(Option<PathBuf>);
     impl Drop for ActiveLmbGuard {
         fn drop(&mut self) {
@@ -2594,7 +2592,7 @@ bad_line_without_equals
 
     #[test]
     fn classification_live_reset_start_frame_warp_and_bad() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::settings::test_guard();
         let _fg_guard = FgResetGuard;
         // Use native MVFG generator (live-switchable 2x..6x without Streamline proxy).
         larp_gpu::dlssfg::ask_generator(Some(3));
@@ -2690,7 +2688,7 @@ bad_line_without_equals
 
     #[test]
     fn env_locked_setting_returns_bad_with_clear_error() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::settings::test_guard();
         let dir = scratch("env-lock");
         let mut s = fresh_state(dir.join("settings.ini"));
         s.store.lock_policy.launch = true;
@@ -2726,7 +2724,7 @@ bad_line_without_equals
 
     #[test]
     fn atomic_file_round_trip_deletes_inbox_and_writes_done_json() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::settings::test_guard();
         let dir = scratch("roundtrip");
         let inbox = dir.join("inbox.txt");
         let tmp = dir.join("inbox.tmp");
@@ -2764,7 +2762,7 @@ bad_line_without_equals
 
     #[test]
     fn reset_batch_waits_for_settle_barrier_and_reports_timeout() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::settings::test_guard();
         let _fg_guard = FgResetGuard;
         // Enable live-switchable MVFG so fg_multiplier = 3x/4x exercises Reset + fg_settled barrier.
         larp_gpu::dlssfg::ask_generator(Some(3));
@@ -2842,7 +2840,7 @@ bad_line_without_equals
 
     #[test]
     fn persist_false_never_touches_lmb_toml_or_settings_files() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::settings::test_guard();
         let dir = scratch("no-persist");
         let ini_path = dir.join("settings.ini");
         let menu_path = dir.join("menu_style.ini");
@@ -2897,7 +2895,7 @@ bad_line_without_equals
 
     #[test]
     fn all_46_live_and_reset_settings_plus_diag_apply_cleanly() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::settings::test_guard();
         let _gpu = store::GPU_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let sync_before = larp_gpu::explicit_sync_interval();
         let dir = scratch("all-46");
@@ -3016,7 +3014,7 @@ bad_line_without_equals
 
     #[test]
     fn atomic_claim_renames_and_prevents_double_processing() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::settings::test_guard();
         let dir = scratch("atomic-claim");
         let inbox = dir.join("inbox.txt");
         let processing = processing_path_for(&inbox);
@@ -3046,7 +3044,7 @@ bad_line_without_equals
 
     #[test]
     fn pre_init_batch_defers_until_overlay_state_ready_and_succeeds() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::settings::test_guard();
         let dir = scratch("pre-init-defer");
         let inbox = dir.join("inbox.txt");
         let done = done_path_for(&inbox);
@@ -3097,7 +3095,7 @@ bad_line_without_equals
 
     #[test]
     fn ephemeral_controls_menu_and_blur_scale_do_not_leak_on_subsequent_persisted_write() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::settings::test_guard();
         let dir = scratch("no-ephemeral-leak");
         let ini_path = dir.join("settings.ini");
         let menu_path = super::super::menu_path(&ini_path);
@@ -3224,7 +3222,7 @@ bad_line_without_equals
 
     #[test]
     fn unified_inbox_supports_rr_raw_preset_scope_and_ephemeral_isolation() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::settings::test_guard();
         let dir = scratch("unified-preset-rr-raw");
         let lmb = dir.join("lmb.toml");
         let seed = "[graphics]\nlod_scale = \"4\"\nupscaler_mode = \"quality\"\n\n[display]\nframe_rate = 90\n";

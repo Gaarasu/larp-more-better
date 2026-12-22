@@ -287,8 +287,24 @@ impl Drop for StubPage {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
         // SAFETY: the guard owns the whole allocation and no title jump reaches it.
-        unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+        if unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) } != 0 {
+            note_stub_released(self.0);
+        }
     }
+}
+
+// The stub pages this thread released, for the tests. Once released, an
+// address can be handed to any other thread's allocation at once, so asking
+// the OS whether it is free races with the other tests.
+#[cfg(test)]
+thread_local! {
+    static RELEASED_STUB_PAGES: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn note_stub_released(_at: usize) {
+    #[cfg(test)]
+    RELEASED_STUB_PAGES.with(|pages| pages.borrow_mut().push(_at));
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -326,9 +342,9 @@ mod tests {
     use std::ffi::OsStr;
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
-        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-        VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree, VirtualProtect, VirtualQuery,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -485,6 +501,12 @@ mod tests {
 
     unsafe fn free(at: *mut u8) {
         assert_ne!(unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) }, 0);
+    }
+
+    /// Takes the stub pages this thread released since the last call. With
+    /// `--test-threads=1` every test runs on the same thread.
+    fn take_released_stub_pages() -> Vec<usize> {
+        RELEASED_STUB_PAGES.with(|pages| std::mem::take(&mut *pages.borrow_mut()))
     }
 
     unsafe fn query(at: usize) -> MEMORY_BASIC_INFORMATION {
@@ -981,6 +1003,7 @@ mod tests {
 
     #[test]
     fn anim_priority_install_refuses_mismatches_without_leaking_the_stub() {
+        take_released_stub_pages();
         let image = unsafe { lpt_image() };
         let base = image as usize;
         let site = unsafe { image.add(LPT_SITE) };
@@ -998,7 +1021,7 @@ mod tests {
         let Err(LptError::Patch { stub, .. }) = (unsafe { hook_lpt_site(site as usize) }) else {
             panic!("a mismatched site must refuse the patch");
         };
-        assert_eq!(unsafe { query(stub) }.State, MEM_FREE);
+        assert_eq!(take_released_stub_pages(), [stub]);
         assert_eq!(
             unsafe { get(site, LPT_SITE_LEN) },
             [0x45, 0x88, 0xbe, 0x9d, 0, 0, 0]
@@ -1008,13 +1031,14 @@ mod tests {
 
     #[test]
     fn stub_page_guard_releases_its_allocation() {
+        take_released_stub_pages();
         let image = unsafe { lpt_image() };
         let page = StubPage::near(image as usize + LPT_SITE).unwrap();
         let at = page.0;
         assert!(rel32(image as usize + LPT_SITE + 5, at).is_some());
         assert_eq!(unsafe { query(at) }.State, MEM_COMMIT);
         drop(page);
-        assert_eq!(unsafe { query(at) }.State, MEM_FREE);
+        assert_eq!(take_released_stub_pages(), [at]);
         unsafe { free(image) };
     }
 }

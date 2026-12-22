@@ -12,6 +12,8 @@ release="${CARGO_TARGET_DIR:-target}/$target/release"
 LARP_RELEASE_KEY_HEX="$pin" cargo xwin build --release --target "$target" -p larp-launcher --bin larp-launcher --example exit_fixture
 cp "$release/larp-launcher.exe" "$dest/"
 printf '%s\n' launcher_setup=done >"$dest/options.ini"
+# The manifest names release v0.6, so the launcher reads only lmb.toml, not options.ini.
+printf '%s\n' '[meta]' 'setup_done = true' >"$dest/lmb.toml"
 cp "$release/examples/exit_fixture.exe" "$dest/bin/larp.exe"
 touch "$dest/title.exe"
 printf '%s\n' '<Game><TitleId>1234ABCD</TitleId></Game>' > "$dest/MicrosoftGame.config"

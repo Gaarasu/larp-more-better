@@ -343,6 +343,12 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
+        /// Also write every container read to this folder, each as `<hash>.dxbc` (the first 16
+        /// hex digits of its BLAKE3): the folder the corpus tests read through
+        /// `LARP_CORPUS_DXBC_DIR`. It must be outside the repository. From your own copy of the
+        /// game; data only.
+        #[arg(long, value_name = "DIR")]
+        export_dxbc: Option<PathBuf>,
     },
     /// Read the ray-tracing sites of every program found (the site finder) and write each
     /// entry the checker accepts to a folder: `<hash>.sites`, read back by the translator
@@ -583,13 +589,15 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
+            export_dxbc,
         } => {
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
             if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
                 larp_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+            let jobs = jobs.map(std::num::NonZeroUsize::get);
+            translate::run(paths, validate, pipelines, list, jobs, export_dxbc)
         }
         Command::Sites { paths, out, listed, only, verbose, dump, check, alone, jobs } => {
             let out = match out.or_else(sites_folder) {
@@ -621,9 +629,9 @@ fn main() -> Result<()> {
                 }
             }
             if check {
-                return translate::run(paths, true, false, false, jobs);
+                return translate::run(paths, true, false, false, jobs, None);
             }
-            translate::run(paths, false, false, false, jobs)?;
+            translate::run(paths, false, false, false, jobs, None)?;
             let written = std::fs::read_dir(&out).map(|d| d.filter_map(Result::ok).filter(|e| e.path().extension().is_some_and(|x| x == "sites")).count()).unwrap_or(0);
             println!("sites: {written} entries in {} (set LARP_SITES_LOCAL to this folder for the translator to read them)", out.display());
             Ok(())
@@ -936,6 +944,19 @@ fn translate_requires_a_positive_worker_count() {
     assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
     assert!(Cli::try_parse_from(["larp", "translate", "--jobs", "1"]).is_ok());
     assert!(Cli::try_parse_from(["larp", "translate"]).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn translate_takes_an_export_folder_and_needs_its_value() {
+    let args = ["larp", "translate", "game", "--export-dxbc", "corpus"];
+    let cli = Cli::try_parse_from(args).unwrap();
+    let Command::Translate { paths, export_dxbc, .. } = cli.command else {
+        panic!("not the translate command");
+    };
+    assert_eq!((paths, export_dxbc), (vec![PathBuf::from("game")], Some(PathBuf::from("corpus"))));
+    let bare = Cli::try_parse_from(["larp", "translate", "--export-dxbc"]);
+    assert_eq!(bare.err().unwrap().kind(), clap::error::ErrorKind::InvalidValue);
 }
 
 /// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).

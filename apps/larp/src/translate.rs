@@ -22,6 +22,8 @@ use larp_hle::modules::d3d12x::shader_replace;
 struct Tally {
     containers: usize,
     duplicates: usize,
+    /// Containers written to the `--export-dxbc` folder.
+    exported: usize,
     programs: usize,
     translated: usize,
     instructions: usize,
@@ -106,6 +108,7 @@ impl Tally {
     fn merge(&mut self, other: Tally) {
         self.containers += other.containers;
         self.duplicates += other.duplicates;
+        self.exported += other.exported;
         self.programs += other.programs;
         self.translated += other.translated;
         self.instructions += other.instructions;
@@ -173,8 +176,10 @@ pub fn run(
     pipelines: bool,
     list: bool,
     jobs: Option<usize>,
+    export: Option<PathBuf>,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
+    let export = export.map(|dir| export_folder(&dir)).transpose()?;
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
@@ -232,7 +237,8 @@ pub fn run(
                                 .flatten(),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            let export = export.as_deref();
+                            translate(job, entry.path(), &seen, export, &mut t, &mut checks);
                         }
                         lock(&total).merge(t);
                     });
@@ -245,6 +251,13 @@ pub fn run(
         "containers   {} ({} duplicates skipped)",
         t.containers, t.duplicates
     );
+    if let Some(dir) = &export {
+        println!(
+            "exported     {} containers to {}",
+            t.exported,
+            dir.display()
+        );
+    }
     println!(
         "programs     {} translated of {} ({} IR instructions)",
         t.translated, t.programs, t.instructions
@@ -322,6 +335,7 @@ fn translate(
     source: &Source,
     path: &Path,
     seen: &Mutex<HashSet<blake3::Hash>>,
+    export: Option<&Path>,
     t: &mut Tally,
     checks: &mut Checks,
 ) {
@@ -332,6 +346,17 @@ fn translate(
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    // Every container, before the filters below: the corpus tests name containers, not code.
+    if let Some(dir) = export {
+        match export_container(dir, &hash, &bytes) {
+            Ok(true) => t.exported += 1,
+            Ok(false) => {}
+            Err(e) => t.fail(
+                format!("export to {}: {}", dir.display(), e.kind()),
+                example,
+            ),
+        }
+    }
     // `LARP_TRANSLATE_ONLY=<hash,hash...>` (each the start of a program's hash): only those
     // programs, for reading one program's translation or its ray-query sites without the
     // minutes the whole set takes.
@@ -833,6 +858,173 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
     }
 }
 
+/// The `--export-dxbc` folder, made if it is not there. Game data never goes into the
+/// repository (`larp_core::policy`).
+fn export_folder(dir: &Path) -> Result<PathBuf> {
+    larp_core::ensure_outside_repo(dir)?;
+    std::fs::create_dir_all(dir)?;
+    Ok(dir.to_path_buf())
+}
+
+/// Writes `bytes` to `<dir>/<hash>.dxbc` unless that file is there already: the name is the
+/// start of the BLAKE3 of the bytes, so a file of that name holds them. Returns whether it
+/// wrote. The bytes go to a file of this call's own first and then take the name, so a reader
+/// never sees part of a container.
+fn export_container(dir: &Path, hash: &str, bytes: &[u8]) -> std::io::Result<bool> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a container hash",
+        ));
+    }
+    let path = dir.join(format!("{hash}.dxbc"));
+    if path.is_file() {
+        return Ok(false);
+    }
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let part = dir.join(format!("{hash}.{}-{n}.part", std::process::id()));
+    if let Err(e) = std::fs::write(&part, bytes) {
+        // A full disk leaves part of a container behind: not a file to keep.
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    publish(&part, &path)
+}
+
+/// Gives `part` the name `path`. Returns whether it did. When `path` is there already, another
+/// worker that read the same container got there first and its bytes are the same: nothing
+/// to count. A hard link takes a name only when it is free, so two workers never both count
+/// one container (a rename would replace the first). Where the file system has no hard
+/// links, a rename does the same job without that guarantee.
+fn publish(part: &Path, path: &Path) -> std::io::Result<bool> {
+    let taken = match std::fs::hard_link(part, path) {
+        Ok(()) => Ok(true),
+        Err(_) if path.is_file() => Ok(false),
+        Err(_) => match std::fs::rename(part, path) {
+            Ok(()) => return Ok(true),
+            // Windows refuses to replace a file someone has open.
+            Err(_) if path.is_file() => Ok(false),
+            Err(e) => Err(e),
+        },
+    };
+    let _ = std::fs::remove_file(part);
+    taken
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-export-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_exported_container_is_named_by_its_hash_and_written_once() {
+        let dir = scratch("once");
+        let bytes = b"DXBC not a real container".to_vec();
+        let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+        assert!(
+            export_container(&dir, &hash, &bytes).unwrap(),
+            "the first export writes"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(format!("{hash}.dxbc"))).unwrap(),
+            bytes
+        );
+        let again = export_container(&dir, &hash, &bytes).unwrap();
+        assert!(!again, "a file of that name holds the bytes");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let only = std::ffi::OsString::from(format!("{hash}.dxbc"));
+        assert_eq!(names, [only], "no part file is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_container_another_worker_already_published_is_counted_once() {
+        let dir = scratch("twice");
+        let path = dir.join("0123456789abcdef.dxbc");
+        let part = dir.join("0123456789abcdef.1-0.part");
+        std::fs::write(&part, b"same").unwrap();
+        assert!(publish(&part, &path).unwrap(), "the first takes the name");
+        std::fs::write(&part, b"same").unwrap();
+        assert!(!publish(&part, &path).unwrap(), "the second finds it taken");
+        assert!(!part.exists(), "the part file is removed");
+        assert_eq!(std::fs::read(&path).unwrap(), b"same");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_container_another_worker_holds_open_is_not_a_failure() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("held");
+        let path = dir.join("0123456789abcdef.dxbc");
+        std::fs::write(&path, b"first").unwrap();
+        // FILE_SHARE_READ only: Windows then refuses to replace the file.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let part = dir.join("0123456789abcdef.1-0.part");
+        std::fs::write(&part, b"first").unwrap();
+        assert!(
+            !publish(&part, &path).unwrap(),
+            "the file is there: nothing to count"
+        );
+        assert!(!part.exists(), "the part file is removed");
+        drop(held);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&part, b"x").unwrap();
+        let gone = dir.join("missing").join("0123456789abcdef.dxbc");
+        assert!(
+            publish(&part, &gone).is_err(),
+            "no file of that name: a real failure"
+        );
+        assert!(!part.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_export_name_that_is_not_a_hash_is_refused() {
+        let dir = scratch("names");
+        for name in [
+            "../0123456789abcde",
+            "0123456789abcdef0",
+            "0123456789abcdeg",
+            "",
+        ] {
+            let e = export_container(&dir, name, b"x").unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{name:?}");
+        }
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "nothing written"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_export_folder_is_refused_inside_the_repository() {
+        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("export-dxbc-never-made");
+        assert!(export_folder(&inside).is_err());
+        assert!(!inside.exists(), "a refused folder is not made");
+        let outside = scratch("outside").join("corpus");
+        assert_eq!(export_folder(&outside).unwrap(), outside);
+        assert!(outside.is_dir());
+        let _ = std::fs::remove_dir_all(outside.parent().unwrap());
+    }
 }

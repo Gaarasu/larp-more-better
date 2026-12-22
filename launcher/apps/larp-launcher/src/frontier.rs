@@ -1506,6 +1506,10 @@ struct CarryState {
     total: AtomicU64,
     cancelled: AtomicBool,
     deadline: Instant,
+    /// Test and debug builds only: the deadline has passed whatever the
+    /// clock says, so a test can pass it once the worker holds the slot.
+    #[cfg(any(test, debug_assertions))]
+    expired: AtomicBool,
 }
 
 impl CarryState {
@@ -1515,7 +1519,17 @@ impl CarryState {
             total: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             deadline,
+            #[cfg(any(test, debug_assertions))]
+            expired: AtomicBool::new(false),
         }
+    }
+
+    fn past_deadline(&self) -> bool {
+        #[cfg(any(test, debug_assertions))]
+        if self.expired.load(Ordering::SeqCst) {
+            return true;
+        }
+        Instant::now() >= self.deadline
     }
 
     fn percent(&self) -> Option<u8> {
@@ -1530,7 +1544,7 @@ impl CarryState {
             "the pipeline catalog copy was cancelled"
         );
         ensure!(
-            Instant::now() < self.deadline,
+            !self.past_deadline(),
             "the pipeline catalog copy did not finish in time"
         );
         Ok(())
@@ -1653,6 +1667,14 @@ impl CarryJob {
         )?;
         held_slot.recv_timeout(Duration::from_secs(30))?;
         Ok((job, resume))
+    }
+
+    /// Passes the job's deadline now. A test that needs the deadline to pass
+    /// after the worker holds the slot calls this on a job with a long limit:
+    /// a short limit can pass before the worker thread has claimed the slot.
+    #[doc(hidden)]
+    pub fn expire(&self) {
+        self.state.expired.store(true, Ordering::SeqCst);
     }
 }
 
@@ -3356,8 +3378,8 @@ mod tests {
         catalog_of(&old, 7, 4096)?;
         let carry = CatalogCarry::between(&old, &fresh).context("carry planned")?;
 
-        let (job, resume) = CarryJob::stalled(carry, Duration::from_millis(50))?;
-        std::thread::sleep(Duration::from_millis(100));
+        let (job, resume) = CarryJob::stalled(carry, COPY_LIMIT)?;
+        job.expire();
         resume.send(())?;
         let claim = finished(job)?;
         assert_eq!(
@@ -3410,7 +3432,7 @@ mod tests {
         let job = CarryJob::spawn(
             fresh.clone(),
             Duration::ZERO,
-            Duration::from_millis(50),
+            COPY_LIMIT,
             || true,
             move |_| {
                 let _ = holding.send(());
@@ -3419,7 +3441,7 @@ mod tests {
             },
         )?;
         held_slot.recv_timeout(Duration::from_secs(30))?;
-        outlive(&job);
+        job.expire();
         resume.send(())?;
         assert_eq!(
             job.hand_off(Instant::now() + Duration::from_secs(30))

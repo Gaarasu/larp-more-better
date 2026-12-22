@@ -394,6 +394,10 @@ fn take(
     let pooled = match kept {
         Some(p) => p,
         None => {
+            // Read here, first, and not in `free`: `free` also runs from
+            // `TAKEN`'s destructor at thread end, after the log's thread-local
+            // buffer is gone, and this switch logs when it is first read.
+            allocator_recycle_on();
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
             };
@@ -584,5 +588,39 @@ mod tests {
 
         drop(home);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_thread_that_ends_holding_allocators_logs_nothing_from_its_destructor() {
+        // The switches are read once per process, so only a fresh one shows
+        // which read comes first.
+        const CHILD: &str = "LARP_TEST_ALLOCATOR_THREAD_END_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "allocators::tests::a_thread_that_ends_holding_allocators_logs_nothing_from_its_destructor";
+            let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", name, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .status()
+                .expect("allocator thread-end test child");
+            assert!(status.success(), "allocator thread-end test child: {status}");
+            return;
+        }
+        if crate::host::host().is_none() {
+            assert!(std::env::var_os("LARP_TEST_REQUIRE_GPU").is_none(), "no D3D12 device");
+            eprintln!("skip: no D3D12 device");
+            return;
+        }
+        larp_core::logging::init();
+        std::thread::spawn(|| {
+            // Takes an allocator for this thread, so `TAKEN` frees it when the
+            // thread ends, after the log's own thread-local buffer (made by the
+            // event below, so destroyed first) is gone. A log line from that
+            // free aborts the process.
+            let (lease, ()) = super::open_with(DIRECT, |_| Ok(())).expect("an allocator");
+            drop(lease);
+            tracing::info!("allocator thread-end test: the thread ends");
+        })
+        .join()
+        .expect("the thread ends");
     }
 }

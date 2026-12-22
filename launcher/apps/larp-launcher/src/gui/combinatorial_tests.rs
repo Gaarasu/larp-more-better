@@ -1794,3 +1794,26 @@ fn mfg_download_job_verifies_and_installs_offline_then_refreshes_settings() -> R
     assert!(close.settle(&mut a, |_| Ok(())));
     Ok(())
 }
+
+#[test]
+fn home_play_center_lands_on_the_play_button_at_every_client_size() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    a.goto(Page::Home);
+    // 100% and 125% scale of the window test's two sizes, and wider and taller clients.
+    for (w, h) in [
+        (1280, 800),
+        (1024, 680),
+        (1600, 1000),
+        (1280, 850),
+        (1920, 1080),
+        (1024, 1000),
+    ] {
+        a.paint(OutputSpec::new(w, h, 1))?;
+        a.soft_publish();
+        let (x, y) = home_play_center(w, h);
+        let hit = a.hits.test(x as f32, y as f32, a.displayed, a.mask);
+        assert_eq!(hit.map(|h| h.node), Some(PLAY), "{w}x{h} at ({x}, {y})");
+    }
+    Ok(())
+}

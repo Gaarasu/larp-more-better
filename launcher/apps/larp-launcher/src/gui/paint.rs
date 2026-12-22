@@ -101,6 +101,18 @@ pub(crate) fn tab_rects(x: f32, y: f32) -> [Rect; TABS.len()] {
 fn readable_mib(mib: usize) -> String {
     format!("{:.0} GB", mib as f64 / 1024.)
 }
+/// How the 1280 x 800 design fits a client of `w` x `h` pixels: the scale, and the design units
+/// it is moved by on each axis to sit in the middle.
+pub(super) fn design_fit(w: u32, h: u32) -> (f32, f32, f32) {
+    let s = (w as f32 / 1280.).min(h as f32 / 800.);
+    (s, (w as f32 / s - 1280.) / 2., (h as f32 / s - 800.) / 2.)
+}
+
+/// Home's PLAY button, in design units, for a design moved by `x`, `y` ([`design_fit`]).
+pub(super) fn home_play(x: f32, y: f32) -> Rect {
+    Rect::new(x + 48., y + 318., 304., 72.)
+}
+
 impl AppState {
     fn background(&mut self, w: u32, h: u32, s: f32, x: f32, y: f32) {
         let home = self.page == Page::Home;
@@ -330,8 +342,7 @@ impl AppState {
     }
     pub fn paint(&mut self, spec: OutputSpec) -> Result<()> {
         let (w, h) = (spec.width, spec.height);
-        let s = (w as f32 / 1280.).min(h as f32 / 800.);
-        let (x, y) = ((w as f32 / s - 1280.) / 2., (h as f32 / s - 800.) / 2.);
+        let (s, x, y) = design_fit(w, h);
         self.background(w, h, s, x, y);
         self.seq += 1;
         self.animate = false;
@@ -584,13 +595,7 @@ impl AppState {
             label(p, "Larp More Better", x + 48., y + 210., 46., WHITE);
             label(p, "Launcher", x + 48., y + 274., 57., PINK);
         }
-        self.button(
-            p,
-            PLAY,
-            Rect::new(x + 48., y + 318., 304., 72.),
-            "PLAY",
-            false,
-        );
+        self.button(p, PLAY, home_play(x, y), "PLAY", false);
         if self.cfg.achievements.enabled {
             self.paint_home_trophy_pill(p, Rect::new(x + 368., y + 318., 256., 72.));
         }

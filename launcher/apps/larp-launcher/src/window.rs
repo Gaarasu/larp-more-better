@@ -1394,6 +1394,7 @@ mod tests {
             // are at 96 DPI (100% scale).
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let px = |v: i32| v * GetDpiForWindow(window).max(96) as i32 / 96;
+            let mut client = (0, 0);
             for (w, h) in [(1280, 800), (1024, 680)] {
                 let (w, h) = (px(w), px(h));
                 let mut r = RECT {
@@ -1426,6 +1427,7 @@ mod tests {
                     r.right,
                     r.bottom
                 );
+                client = (r.right, r.bottom);
             }
             for (msg, w) in [
                 (WM_MOUSEWHEEL, 120 << 16),
@@ -1437,8 +1439,11 @@ mod tests {
                 PostMessageW(Some(window), msg, WPARAM(w), LPARAM(0))?;
             }
             sleep(Duration::from_millis(300));
+            // PLAY where the launcher lays it out for the client it has now.
+            let (x, y) = crate::gui::home_play_center(client.0 as u32, client.1 as u32);
+            let at = (y << 16) | x;
             for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
-                PostMessageW(Some(window), msg, WPARAM(0), LPARAM((354 << 16) | 158))?;
+                PostMessageW(Some(window), msg, WPARAM(0), LPARAM(at as isize))?;
             }
         }
         let mut sys = sysinfo::System::new();

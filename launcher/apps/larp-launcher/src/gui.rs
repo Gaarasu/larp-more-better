@@ -4035,3 +4035,12 @@ impl AppState {
         )
     }
 }
+
+/// The pixel at the middle of Home's PLAY button in a client of `w` x `h` pixels, once the page
+/// stopped sliding in: for tests that click the real window.
+#[cfg(test)]
+pub(crate) fn home_play_center(w: u32, h: u32) -> (i32, i32) {
+    let (s, x, y) = paint::design_fit(w, h);
+    let r = paint::home_play(x, y);
+    (((r.x + r.w * 0.5) * s) as i32, ((r.y + r.h * 0.5) * s) as i32)
+}

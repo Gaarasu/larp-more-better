@@ -1390,7 +1390,12 @@ mod tests {
         };
         sleep(Duration::from_millis(1100));
         unsafe {
+            // The launcher is per-monitor DPI aware. Size it in its own pixels: the sizes below
+            // are at 96 DPI (100% scale).
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let px = |v: i32| v * GetDpiForWindow(window).max(96) as i32 / 96;
             for (w, h) in [(1280, 800), (1024, 680)] {
+                let (w, h) = (px(w), px(h));
                 let mut r = RECT {
                     right: w,
                     bottom: h,

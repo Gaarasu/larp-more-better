@@ -317,6 +317,10 @@ impl AppState {
     }
 }
 
+#[cfg(all(test, windows))]
+#[path = "../test_junction.rs"]
+mod test_junction;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,12 +332,7 @@ mod tests {
         #[cfg(windows)]
         {
             if junction {
-                let output = std::process::Command::new("cmd")
-                    .args(["/c", "mklink", "/J"])
-                    .arg(path)
-                    .arg(target)
-                    .output()?;
-                ensure!(output.status.success(), "{output:?}");
+                test_junction::make(target, path)?;
                 return Ok(true);
             }
             match std::os::windows::fs::symlink_dir(target, path) {
@@ -441,10 +440,7 @@ mod tests {
                 let d = tempfile::tempdir()?;
                 let root = d.path();
                 let mut a = install(root)?;
-                // One component at a time: `mklink` reads a `/` in a path as a switch.
-                let path = location
-                    .split('/')
-                    .fold(root.to_path_buf(), |path, part| path.join(part));
+                let path = root.join(location);
                 if path.exists() {
                     fs::rename(&path, root.join("original"))?;
                 }
@@ -527,18 +523,8 @@ mod tests {
         let file = sentinel.join("keep");
         fs::write(&file, b"unchanged")?;
         let junction = root.join(OLD).join("nested");
-        println!(
-            "cmd /c mklink /J {} {}",
-            junction.display(),
-            sentinel.display()
-        );
-        let output = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(&junction)
-            .arg(&sentinel)
-            .output()?;
-        ensure!(output.status.success(), "{output:?}");
-        println!("{}", String::from_utf8_lossy(&output.stdout).trim());
+        test_junction::make(&sentinel, &junction)?;
+        println!("junction {} -> {}", junction.display(), sentinel.display());
         let scan = size(&root, &AtomicBool::new(false)).unwrap_err();
         let deletion = remove(&root, 110, || Ok(a.release.take().unwrap())).unwrap_err();
         assert_eq!(scan.to_string(), "Cache reparse point");

@@ -28,5 +28,9 @@ fs2="0.4"
 windows-sys={version="0.61",features=["Win32_UI_Input_XboxController"]}
 windows={version="0.62.2",features=["Wdk_System_SystemInformation","Wdk_System_SystemServices","Win32_Graphics_Dxgi_Common","Win32_Graphics_Gdi","Win32_Graphics_Dwm","Win32_UI_HiDpi","Win32_UI_Input_KeyboardAndMouse","Win32_System_LibraryLoader","Win32_UI_Shell_Common","Win32_System_Power","Win32_System_Registry","Win32_System_Threading","Win32_UI_Shell","Win32_Storage_FileSystem","Win32_UI_WindowsAndMessaging","Win32_System_Com","Win32_Security","Win32_Security_Authentication_Identity","Win32_Security_Authorization","Win32_Security_WinTrust","Win32_Security_Cryptography","Win32_Security_Cryptography_Catalog","Win32_Security_Cryptography_Sip","Win32_System_SystemInformation","Win32_System_JobObjects","Win32_System_Memory","Win32_System_ProcessStatus"]}
 
+# Tests only (`src/test_junction.rs`): the features for making an NTFS junction in process.
+[target.'cfg(windows)'.dev-dependencies]
+windows={version="0.62.2",features=["Win32_System_IO","Win32_System_Ioctl","Win32_System_SystemServices"]}
+
 [target.'cfg(unix)'.dependencies]
 rustix={version="1",features=["fs"]}

@@ -333,6 +333,10 @@ pub(super) fn scan(data: &[u8], blocked: &regex::bytes::RegexSet) -> Result<()> 
     Ok(())
 }
 
+#[cfg(all(test, windows))]
+#[path = "../test_junction.rs"]
+mod test_junction;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,14 +792,7 @@ mod tests {
             let junction = resolved_root(&dir)?;
             fs::remove_file(dir.join("manifest"))?;
             fs::remove_dir(&dir)?;
-            ensure!(
-                std::process::Command::new("cmd")
-                    .args(["/c", "mklink", "/J"])
-                    .arg(&junction)
-                    .arg(outside.path())
-                    .status()?
-                    .success()
-            );
+            test_junction::make(outside.path(), &junction)?;
         }
         assert!(build(plan(root, true)).is_err());
         assert!(!root.join("reports").exists());

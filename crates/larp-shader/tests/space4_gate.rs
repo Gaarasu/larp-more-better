@@ -4,6 +4,23 @@
 
 use std::path::PathBuf;
 
+/// Whether `emit::translate` has a program in `bytes` to translate: a DXIL part whose programs
+/// decode and include a vertex, pixel, compute or mesh program. Programs that do not decode
+/// count as having one, so the translation reports them.
+fn has_translated_stage(bytes: &[u8]) -> bool {
+    use larp_shader::{Container, FourCC, HwStage};
+    let Ok(c) = Container::parse(bytes) else {
+        return true;
+    };
+    let Some(dxil) = c.part(FourCC::DXIL) else {
+        return false;
+    };
+    larp_shader::native_programs(dxil.data).map_or(true, |programs| {
+        let stages = [HwStage::Vs, HwStage::Ps, HwStage::Cs, HwStage::Ms];
+        programs.iter().any(|p| stages.contains(&p.stage))
+    })
+}
+
 /// `name` (with `.exe` on Windows) under `LARP_TOOLS` (`dxc/bin`, `bin`) or on `PATH`.
 fn find_tool(name: &str) -> Option<PathBuf> {
     let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
@@ -381,6 +398,7 @@ fn full_2527_corpus_space4_dxv_and_sass_dump() {
     let total = files.len();
     let next = AtomicUsize::new(0);
     let passed = AtomicUsize::new(0);
+    let skipped = AtomicUsize::new(0);
     let ps_promoted = AtomicUsize::new(0);
     let ps_with_uav = AtomicUsize::new(0);
     let cs_promoted = AtomicUsize::new(0);
@@ -403,6 +421,14 @@ fn full_2527_corpus_space4_dxv_and_sass_dump() {
                         continue;
                     }
                 };
+                // `emit::translate` takes a container's vertex, pixel, compute or mesh program. A
+                // folder from `larp translate --export-dxbc` also holds containers with none
+                // (other stages, or no DXIL part): nothing to translate or validate. A
+                // container whose programs do not decode still goes on, and fails below.
+                if !has_translated_stage(&bytes) {
+                    skipped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 let out = match larp_shader::emit::translate(&bytes) {
                     Ok(o) => o,
                     Err(e) => {
@@ -469,13 +495,15 @@ fn full_2527_corpus_space4_dxv_and_sass_dump() {
 
     let fails = fails.into_inner().unwrap();
     println!(
-        "FULL CORPUS DXV: {}/{} passed, {} failed | ps_space4_promoted={} (ps_with_uav={}), cs_space4_promoted={}",
+        "FULL CORPUS DXV: {}/{} passed, {} failed, {} without a program to translate | ps_space4_promoted={} (ps_with_uav={}), cs_space4_promoted={}",
         passed.load(Ordering::Relaxed),
         total,
         fails.len(),
+        skipped.load(Ordering::Relaxed),
         ps_promoted.load(Ordering::Relaxed),
         ps_with_uav.load(Ordering::Relaxed),
         cs_promoted.load(Ordering::Relaxed),
     );
     assert!(fails.is_empty(), "corpus dxv failures ({}): {:?}", fails.len(), &fails[..fails.len().min(10)]);
+    assert!(passed.load(Ordering::Relaxed) > 0, "no container in {} had a program to check", dir.display());
 }

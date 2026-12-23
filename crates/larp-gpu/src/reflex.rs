@@ -1730,9 +1730,14 @@ fn percentile_pair(values: &mut [u64]) -> [u64; 2] {
     [at(0.50), at(0.95)]
 }
 
+/// `issued` is the last frame number we gave out. An overlay that sets Reflex
+/// markers of its own (RivaTuner Statistics Server with `ReflexSetLatencyMarker=1`)
+/// uses numbers far above ours; one of those kept as the newest seen would make
+/// every later frame of ours look old.
 fn summarize_latency_reports(
     reports: &[FrameReport],
     prev_max_frame: u64,
+    issued: u64,
     sleep_samples: &[u64],
 ) -> Option<LatencyBreakdown> {
     let mut sim = Vec::with_capacity(64);
@@ -1744,7 +1749,7 @@ fn summarize_latency_reports(
     let mut latest_gpu_render_us = 0u64;
 
     for r in reports {
-        if r.frame <= prev_max_frame || r.simulation_start == 0 || r.gpu_end < r.simulation_start {
+        if r.frame <= prev_max_frame || r.frame > issued || r.simulation_start == 0 || r.gpu_end < r.simulation_start {
             continue;
         }
         let gpu_us = if r.gpu_active_us != 0 {
@@ -1835,7 +1840,7 @@ fn maybe_log_latency_1hz(api: &Api) {
     if status != 0 {
         return;
     }
-    let Some(summary) = summarize_latency_reports(&box_res.frames, prev_max_frame, &sleep_samples) else {
+    let Some(summary) = summarize_latency_reports(&box_res.frames, prev_max_frame, LAST.load(Relaxed), &sleep_samples) else {
         return;
     };
     if summary.latest_gpu_render_us > 0 {
@@ -3377,7 +3382,7 @@ mod tests {
             };
         }
         let sleeps = [0u64, 500, 1_000, 1_500, 2_000];
-        let s = summarize_latency_reports(&ring, 104, &sleeps).expect("frames 105..=109 summarized");
+        let s = summarize_latency_reports(&ring, 104, 109, &sleeps).expect("frames 105..=109 summarized");
         assert_eq!(s.count, 5);
         assert_eq!(s.max_frame, 109);
         assert_eq!(s.sim_us, [4_700, 4_900]);
@@ -3386,7 +3391,19 @@ mod tests {
         assert_eq!(s.gpu_render_us, [11_900, 12_300]);
         assert_eq!(s.total_driver_lat_us, [20_400, 20_800]);
         assert_eq!(s.sleep_us, [1_000, 2_000]);
-        assert!(summarize_latency_reports(&ring, 109, &[]).is_none());
+        assert!(summarize_latency_reports(&ring, 109, 109, &[]).is_none());
+    }
+
+    #[test]
+    fn an_overlays_frame_number_does_not_hide_the_frames_after_it() {
+        // Seen in the menus, before any game tick: "RTSS" and a counter.
+        const OVERLAYS: u64 = 0x5254_5353_0000_005B;
+        let zero: FrameReport = unsafe { std::mem::zeroed() };
+        let report = |frame| FrameReport { frame, simulation_start: 1_000, gpu_end: 9_000, gpu_active_us: 7_000, ..zero };
+        assert!(summarize_latency_reports(&[report(OVERLAYS)], 0, 12, &[]).is_none());
+        let s = summarize_latency_reports(&[report(OVERLAYS), report(11)], 0, 12, &[]).expect("frame 11 is ours");
+        assert_eq!((s.count, s.max_frame), (1, 11));
+        assert!(summarize_latency_reports(&[report(12)], s.max_frame, 12, &[]).is_some());
     }
 
     #[test]

@@ -1570,6 +1570,11 @@ fn begin_tick(api: Option<&Api>) {
     record_sleep_sample(slept_us);
     larp_core::phase::tick_begin(slept_us);
     TICK_TID.store(current_tid(), Relaxed);
+    if crate::cardzones::times() {
+        let [number, began] = &TICK_BEGAN[(frame % 64) as usize];
+        began.store(clock_us(), Relaxed);
+        number.store(frame, Relaxed);
+    }
     TICK.store(frame, Relaxed);
     SIM_OPEN.store(frame, Relaxed);
     if PING_PENDING.swap(false, Relaxed) {
@@ -1617,6 +1622,28 @@ fn sleep_before_tick(api: &Api, frame: u64) -> Option<u64> {
     note_sleep(refused);
     arm_after_sleep(paced, (!refused).then_some((backend, epoch)));
     Some(before.elapsed().as_micros() as u64)
+}
+
+/// With `LARP_CARD_TIMES`: the frame number of each of the last ticks and when it
+/// began (after the driver's sleep, so when it reads its input).
+static TICK_BEGAN: [[AtomicU64; 2]; 64] = [const { [const { AtomicU64::new(0) }; 2] }; 64];
+/// Since the last line: the ticks presented, the microseconds from a tick's begin
+/// to the end of its present, and the longest. The sleep is there to keep it short.
+static TICK_TO_PRESENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn clock_us() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+fn note_tick_presented(frame: u64) {
+    let [number, began] = &TICK_BEGAN[(frame % 64) as usize];
+    if frame != 0 && number.swap(0, Relaxed) == frame {
+        let us = clock_us().saturating_sub(began.load(Relaxed));
+        TICK_TO_PRESENT[0].fetch_add(1, Relaxed);
+        TICK_TO_PRESENT[1].fetch_add(us, Relaxed);
+        TICK_TO_PRESENT[2].fetch_max(us, Relaxed);
+    }
 }
 
 /// Counts a sleep before a game tick of `us` microseconds, for [`line`].
@@ -1723,6 +1750,9 @@ pub(crate) fn present_end(frame: u64) {
         && let Some(api) = api()
     {
         mark(api, frame, Kind::PresentEnd);
+        if crate::cardzones::times() {
+            note_tick_presented(frame);
+        }
         maybe_log_latency_1hz(api);
     }
 }
@@ -1857,6 +1887,25 @@ fn maybe_log_latency_1hz(api: &Api) {
     box_res.version = version::<LatencyResult>();
     // SAFETY: `api.device` is the live `ID3D12Device` and `box_res` has `NV_LATENCY_RESULT_PARAMS_VER1` layout.
     let status = unsafe { get_latency(api.device as *mut c_void, &raw mut *box_res) };
+    if crate::cardzones::times() {
+        let newest = box_res.frames.iter().max_by_key(|r| r.frame).copied();
+        let count = |f: fn(&FrameReport) -> bool| box_res.frames.iter().filter(|r| r.frame != 0 && f(r)).count();
+        let since = |r: &FrameReport, t: u64| t as i64 - r.simulation_start as i64;
+        tracing::info!(
+            status,
+            prev_max_frame,
+            filled = count(|_| true),
+            no_simulation = count(|r| r.simulation_start == 0),
+            no_gpu_end = count(|r| r.gpu_end == 0),
+            newest = ?newest.map(|r| (r.frame, r.simulation_start != 0)),
+            newest_from_simulation_start_us = ?newest.map(|r| {
+                [r.simulation_end, r.submit_start, r.submit_end, r.present_start, r.present_end, r.gpu_start, r.gpu_end]
+                    .map(|t| since(&r, t))
+            }),
+            newest_gpu_active_us = newest.map(|r| r.gpu_active_us),
+            "Reflex GetLatency raw (LARP_CARD_TIMES)"
+        );
+    }
     if status != 0 {
         return;
     }
@@ -2199,6 +2248,15 @@ pub(crate) fn line() {
         return;
     }
     let refused = REFUSED.swap(0, Relaxed);
+    let [presented, to_present, longest_to_present] = [0, 1, 2].map(|i| TICK_TO_PRESENT[i].swap(0, Relaxed));
+    if presented != 0 {
+        tracing::info!(
+            "  tick to present (LARP_CARD_TIMES): {presented} ticks presented, {:.1} ms from a tick's begin to the end of \
+             its present on average, the longest {:.1} ms",
+            to_present as f64 / 1e3 / presented as f64,
+            longest_to_present as f64 / 1e3,
+        );
+    }
     if sleeps != 0 {
         tracing::info!(
             "  Reflex: {} sleeps before a game tick since the last line, {:.1} ms on average, the longest {:.1} ms",

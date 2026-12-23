@@ -127,7 +127,7 @@ fn init_times() -> bool {
 /// callers (`tablefill::add`, `descriptor::stage::ways::add`) avoid 700M+
 /// out-of-line `OnceLock` calls per minute.
 #[inline(always)]
-pub(crate) fn times() -> bool {
+pub fn times() -> bool {
     match TIMES_STATE.load(Ordering::Relaxed) {
         1 => false,
         2 => true,
@@ -705,6 +705,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
         sum(queue, &m.marks, t);
+        sum_phases(queue, &m.marks, t, &mut PHASES.lock().unwrap_or_else(|e| e.into_inner()));
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -771,6 +772,80 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
     }
+}
+
+/// What one render phase of the title's took since the last report: the
+/// card's ticks per host queue in draws, dispatches and everything else
+/// ([`kind_of`]), and its calls on the recording threads with their
+/// microseconds, waits in them included.
+#[derive(Default, Clone, Copy)]
+struct Phase {
+    ticks: [[u64; 3]; 2],
+    calls: u64,
+    recorded_us: u64,
+}
+
+/// [`Phase`]s by name; under "" the work no phase was named for.
+static PHASES: Mutex<std::collections::BTreeMap<&'static str, Phase>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Which of [`Phase`]'s three kinds a mark's work is: 0 draws, 1 dispatches,
+/// 2 the rest (the layer's own work, a list's start).
+fn kind_of(name: &str) -> usize {
+    if name.starts_with("draws") {
+        0
+    } else if name.starts_with("compute ") || name.contains("[compute ") || name == "dispatches" {
+        1
+    } else {
+        2
+    }
+}
+
+/// With `LARP_CARD_TIMES`: the title recorded the phase `what` on this
+/// thread for `us` microseconds.
+pub fn title_recorded(what: &'static str, us: u64) {
+    let mut phases = PHASES.lock().unwrap_or_else(|e| e.into_inner());
+    let phase = phases.entry(what).or_default();
+    phase.calls += 1;
+    phase.recorded_us += us;
+}
+
+/// Adds a landed list's stretches to the phases they were recorded in.
+fn sum_phases(queue: usize, marks: &[Mark], t: &[u64], phases: &mut std::collections::BTreeMap<&'static str, Phase>) {
+    for (k, mark) in marks.iter().enumerate() {
+        let phase = phases.entry(mark.scope.unwrap_or("")).or_default();
+        phase.ticks[queue][kind_of(&mark.name)] += t[k + 1].saturating_sub(t[k]);
+    }
+}
+
+/// The phases' line of [`report`], the heaviest on the card first. `hz`: the
+/// clock of each host queue; 0 when it could not be read, and its times are
+/// then 0.
+fn phases_text(phases: std::collections::BTreeMap<&'static str, Phase>, hz: [u64; 2], frames: f64) -> String {
+    let ms = |queue: usize, ticks: u64| match hz[queue] {
+        0 => 0.0,
+        hz => ticks as f64 * 1e3 / hz as f64 / frames,
+    };
+    let mut rows: Vec<(f64, String)> = phases
+        .into_iter()
+        .map(|(name, p)| {
+            let [graphics, compute] = [0, 1].map(|queue| p.ticks[queue].map(|ticks| ms(queue, ticks)));
+            let card = graphics.iter().sum::<f64>();
+            let beside = compute.iter().sum::<f64>();
+            let name = if name.is_empty() { "no phase named" } else { name };
+            let text = format!(
+                "{name} {card:.3} (draws {:.3}, dispatches {:.3}, other {:.3}; compute queue {beside:.3}; recorded in \
+                 {:.3} by {:.1} calls)",
+                graphics[0],
+                graphics[1],
+                graphics[2],
+                p.recorded_us as f64 / 1e3 / frames,
+                p.calls as f64 / frames,
+            );
+            (card + beside, text)
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    rows.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("; ")
 }
 
 /// The name of the time on a queue between its lists ([`between`]).
@@ -998,6 +1073,12 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    let phases = std::mem::take(&mut *PHASES.lock().unwrap_or_else(|e| e.into_inner()));
+    let hz = [0, 1].map(|queue| crate::host::host().and_then(|h| h.queue_clock(queue)).map_or(0, |(_, hz)| hz));
+    tracing::info!(
+        "the card's time by the title's render phase (LARP_CARD_TIMES), ms a frame over {frames:.0} frames: {}",
+        phases_text(phases, hz, frames)
+    );
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -1050,6 +1131,33 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+
+    #[test]
+    fn a_phases_work_is_summed_by_queue_and_kind_with_the_time_it_was_recorded_in() {
+        let mark = |scope, name: &'static str| Mark { scope, name: Cow::Borrowed(name) };
+        let mut phases = std::collections::BTreeMap::new();
+        let marks = [
+            mark(None, START),
+            mark(Some("phase 1"), "draws: vertex 01 + pixel 02"),
+            mark(Some("phase 1"), "compute 03"),
+            mark(Some("phase 1"), "blur [compute 04]"),
+        ];
+        sum_phases(0, &marks, &[0, 100, 1_100, 3_100, 7_100], &mut phases);
+        sum_phases(1, &marks[2..3], &[0, 500], &mut phases);
+        phases.get_mut("phase 1").unwrap().recorded_us = 4_000;
+        phases.get_mut("phase 1").unwrap().calls = 2;
+        assert_eq!(
+            phases_text(phases, [1_000_000, 1_000_000], 2.0),
+            "phase 1 3.500 (draws 0.500, dispatches 3.000, other 0.000; compute queue 0.250; recorded in 2.000 by 1.0 \
+             calls); no phase named 0.050 (draws 0.000, dispatches 0.000, other 0.050; compute queue 0.000; recorded in \
+             0.000 by 0.0 calls)"
+        );
     }
 }
 

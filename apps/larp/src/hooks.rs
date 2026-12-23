@@ -1564,17 +1564,21 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+    let began = larp_hle::cardzones::times().then(std::time::Instant::now);
     let result = original(phase);
     larp_hle::cardzones::title_records(before);
+    if let (Some(began), Some((name, _))) = (began, names) {
+        larp_hle::cardzones::title_recorded(name, began.elapsed().as_micros() as u64);
+    }
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
+/// In a build that is a profiler's client, or with `LARP_CARD_TIMES`: detours the title's call of a
 /// render phase in the image at `base`, if it is a build we have it for,
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    if !larp_tracy::ON && !larp_hle::cardzones::times() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";

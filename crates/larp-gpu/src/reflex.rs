@@ -648,6 +648,26 @@ fn use_markers_flag() -> u8 {
     })
 }
 
+fn parse_min_queue_time(value: Option<&str>) -> u8 {
+    u8::from(parse_cpu_bypass(value))
+}
+
+/// `LARP_REFLEX_MIN_QUEUE_TIME` (default off): `bUseMinQueueTime`, in the words of
+/// NVIDIA's header "Consider all submission overlaps (both in between frames and
+/// within each frame)". The title sends a frame in about 19 submissions while the
+/// card works on it. Without the flag the driver's sleep leaves the card idle
+/// between them.
+fn min_queue_time_flag() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = parse_min_queue_time(std::env::var("LARP_REFLEX_MIN_QUEUE_TIME").ok().as_deref());
+        if v != 0 {
+            tracing::info!("Reflex: bUseMinQueueTime=1 (LARP_REFLEX_MIN_QUEUE_TIME=1)");
+        }
+        v
+    })
+}
+
 fn sleep_mode(on: bool, boost: bool, interval_us: u32) -> SleepMode {
     SleepMode {
         version: version::<SleepMode>(),
@@ -655,7 +675,7 @@ fn sleep_mode(on: bool, boost: bool, interval_us: u32) -> SleepMode {
         boost: u8::from(boost),
         minimum_interval_us: interval_us,
         use_markers: use_markers_flag(),
-        use_min_queue_time: 0,
+        use_min_queue_time: min_queue_time_flag(),
         reserved: [0; 30],
     }
 }
@@ -3392,6 +3412,16 @@ mod tests {
         assert_eq!(s.total_driver_lat_us, [20_400, 20_800]);
         assert_eq!(s.sleep_us, [1_000, 2_000]);
         assert!(summarize_latency_reports(&ring, 109, 109, &[]).is_none());
+    }
+
+    #[test]
+    fn the_minimum_queue_time_is_asked_for_only_when_the_switch_says_so() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("maybe")] {
+            assert_eq!(parse_min_queue_time(off), 0, "{off:?}");
+        }
+        for on in [Some("1"), Some(" on "), Some("TRUE")] {
+            assert_eq!(parse_min_queue_time(on), 1, "{on:?}");
+        }
     }
 
     #[test]

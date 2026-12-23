@@ -167,6 +167,10 @@ fn compare(l: &Legacy, c: &Case) -> Result<()> {
         // Explicit rr_rt_blend = "off" from quality.json is now exported instead of silently dropped.
         expected.insert("LARP_RR_RT_BLEND".into(), "off".into());
     }
+    if matches!(c.case.as_str(), "workers-12" | "workers-13" | "workers-15") {
+        // The fixture holds 5, 6 and 6: v0.6 gave 8 workers only from 16 logical processors.
+        expected.insert("LARP_SUBRENDER_WORKERS".into(), "8".into());
+    }
     for key in got.keys().chain(expected.keys()) {
         ensure!(
             got.get(key) == expected.get(key),

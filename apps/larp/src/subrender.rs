@@ -3791,11 +3791,13 @@ mod worker_cap_tests {
 
     #[test]
     fn direct_start_scales_with_logical_processors_and_respects_cap() {
-        assert_eq!(worker_count(None, None, 8, Some(12)), 5);
-        assert_eq!(worker_count(None, None, 8, Some(13)), 6);
+        assert_eq!(worker_count(None, None, 8, Some(7)), 5);
+        assert_eq!(worker_count(None, None, 8, Some(8)), 6);
+        assert_eq!(worker_count(None, None, 8, Some(11)), 6);
+        assert_eq!(worker_count(None, None, 8, Some(12)), 8);
         assert_eq!(worker_count(None, None, 8, Some(16)), 8);
         assert_eq!(worker_count(None, None, 6, Some(16)), 6);
-        assert_eq!(worker_count(None, Some(7), 8, Some(12)), 5);
+        assert_eq!(worker_count(None, Some(7), 8, Some(12)), 7);
         assert_eq!(worker_count(None, Some(3), 8, Some(12)), 3);
         assert_eq!(worker_count(None, None, 8, None), 8);
     }
@@ -4167,11 +4169,11 @@ mod tests {
         assert_eq!(worker_count_for_topology(None, None, 8, Some(24), Some(&topo_285k)), 6);
         assert_eq!(worker_count_for_topology(Some(8), None, 8, Some(24), Some(&topo_285k)), 8);
 
-        // Core Ultra 9 185H: 6P/12T + 8E + 2LP-E = 22 LPs -> 5 workers (not 8!).
+        // Core Ultra 9 185H: 6P/12T + 8E + 2LP-E = 22 LPs -> 8 workers, from its 12 P-LPs.
         let mut cores_185h: Vec<(u8, u64)> = (0..6).map(|i| (1, 0b11u64 << (i * 2))).collect();
         cores_185h.extend((12..22).map(|lp| (0, 1u64 << lp)));
         let topo_185h = HybridTopology::from_masks(&cores_185h, &[(24 << 20, 0x000F_FFFF)], 0x003F_FFFF).unwrap();
-        assert_eq!(worker_count_for_topology(None, None, 8, Some(22), Some(&topo_185h)), 5);
+        assert_eq!(worker_count_for_topology(None, None, 8, Some(22), Some(&topo_185h)), 8);
         assert_eq!(worker_count_for_topology(Some(7), None, 8, Some(22), Some(&topo_185h)), 7);
 
         // Ryzen 7 9800X3D: 8C/16T uniform -> 8 workers unchanged.

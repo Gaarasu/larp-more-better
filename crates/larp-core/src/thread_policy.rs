@@ -537,40 +537,43 @@ pub fn is_intel_long_pause_cpu() -> bool {
     })
 }
 
-/// Recording worker budget by logical processor count for uniform (non-hybrid)
-/// CPUs, matching the launcher's automatic rule.
+/// Recording worker budget by the number of fast logical processors: all of
+/// them on a uniform CPU, the P-cores' on a hybrid one. The launcher and
+/// `launch.ps1` carry the same rule.
+///
+/// The title's own 5 workers record the whole lighting phase on one thread and
+/// the frame waits for it; the lighting split needs more than 5
+/// (`apps/larp/src/subrender.rs`). 8 workers were the fastest on 12 logical
+/// processors. With as many workers as logical processors or more (8 on 8, 6
+/// and 8 on 6) some runs froze for 0.2 to 0.9 s at a time, so 8 to 11 get 6 and
+/// fewer keep the title's 5.
 #[must_use]
 pub fn recommended_subrender_workers(logical_processors: usize) -> usize {
     match logical_processors {
-        0..=12 => 5,
-        13..=15 => 6,
+        0..=7 => 5,
+        8..=11 => 6,
         _ => 8,
     }
 }
 
-/// Recording worker budget on hybrid CPUs sized from physical P-cores and P-LPs
-/// so `HIGHEST`-priority Subrender workers do not spill onto slower E-cores or
-/// L3-less LP-E cores at the frame join barrier:
-/// - `<= 6` P-cores (`12600K`/`13600K`/`14600KF`/`185H`/`285H`): `5` workers
-///   (leaves P-core headroom for Render + Main + Audio).
-/// - `8` P-cores without HT (`265`/`275HX`/`285K`, `p_lps < 16`): `6` workers
-///   (`6` Subrender + `1` Render + `1` Main = `8` P-cores exact).
-/// - `>= 8` P-cores with HT (`p_lps >= 16`, `12700K`..`14900K`) or `>= 10`
-///   physical P-cores: `8` workers.
+/// Recording worker budget on hybrid CPUs: the uniform rule over the P-cores'
+/// logical processors, so E-cores and LP-E cores never raise the count.
+/// - 12 or more P-LPs (`12600K`..`14900K`, `185H`): `8` workers.
+/// - 8 or 9 P-LPs (`265K`/`275HX`/`285K` without HT): `6` workers.
+/// - Fewer (`285H`): `5` workers.
+/// - `>= 10` physical P-cores: `8` workers.
 #[must_use]
 pub fn recommended_hybrid_subrender_workers(p_phys_cores: usize, p_lps: usize) -> usize {
-    if p_phys_cores <= 6 {
-        5
-    } else if p_phys_cores >= 10 || (p_phys_cores >= 8 && p_lps >= 16) {
+    if p_phys_cores >= 10 {
         8
     } else {
-        6
+        recommended_subrender_workers(p_lps)
     }
 }
 
-/// Topology-aware Subrender worker budget: uses P-core/P-LP sizing on hybrid
-/// CPUs and preserves the exact logical-CPU rule on uniform CPUs (e.g. AMD
-/// `9800X3D` 8C/16T -> 8, 6C/12T -> 5).
+/// Topology-aware Subrender worker budget: counts the P-cores' logical
+/// processors on hybrid CPUs and all of them on uniform CPUs (AMD `9800X3D`
+/// 8C/16T -> 8, `5600X` 6C/12T -> 8).
 #[must_use]
 pub fn recommended_subrender_workers_for_topology(
     logical_processors: usize,
@@ -3296,14 +3299,20 @@ mod tests {
     fn recommended_subrender_workers_matches_hybrid_and_uniform_topologies() {
         // (name, p_cores, p_smt, ring_e, lpe, expected_workers)
         let cases = [
-            ("i5-12600K (6P/12T + 4E)", 6, 2, 4, 0, 5),
-            ("i5-14600KF (6P/12T + 8E)", 6, 2, 8, 0, 5),
-            ("Core Ultra 9 185H (6P/12T + 8E + 2LP-E)", 6, 2, 8, 2, 5),
+            ("i5-12600K (6P/12T + 4E)", 6, 2, 4, 0, 8),
+            ("i5-14600KF (6P/12T + 8E)", 6, 2, 8, 0, 8),
+            ("Core Ultra 9 185H (6P/12T + 8E + 2LP-E)", 6, 2, 8, 2, 8),
             ("Core Ultra 9 285H (6P/6T + 8E + 2LP-E no-HT)", 6, 1, 8, 2, 5),
             ("Core Ultra 9 285K/275HX (8P/8T + 16E no-HT)", 8, 1, 16, 0, 6),
             ("i9-14900K (8P/16T + 16E)", 8, 2, 16, 0, 8),
+            ("10 P-cores without HT (10P/10T + 8E)", 10, 1, 8, 0, 8),
             ("Ryzen 7 9800X3D (8C/16T uniform)", 8, 2, 0, 0, 8),
-            ("Ryzen 5 5600X / i5-12400F (6C/12T uniform)", 6, 2, 0, 0, 5),
+            ("Ryzen 5 5600X / i5-12400F (6C/12T uniform)", 6, 2, 0, 0, 8),
+            ("i7-1260P (4P/8T + 8E)", 4, 2, 8, 0, 6),
+            ("i5-1235U (2P/4T + 8E)", 2, 2, 8, 0, 5),
+            ("Ryzen 3 3300X (4C/8T uniform)", 4, 2, 0, 0, 6),
+            ("i5-9400F (6C/6T uniform)", 6, 1, 0, 0, 5),
+            ("i5-7600 (4C/4T uniform)", 4, 1, 0, 0, 5),
         ];
 
         for (name, p_cores, p_smt, ring_e, lpe, expected) in cases {

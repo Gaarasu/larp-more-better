@@ -2149,12 +2149,12 @@ try {
         foreach ($file in $scripts) { $null = Read-ScriptAst $file.Name }
     }
 
-    Test-Case 'Resolve-SubrenderWorkers protects 6-core CPUs and keeps 8 workers on 16T+' {
+    Test-Case 'Resolve-SubrenderWorkers gives 8 workers from 12 logical processors and 6 from 8' {
         . (Get-TestFunction $launch 'Resolve-SubrenderWorkers')
-        foreach ($pair in @(@(0, '5'), @(6, '5'), @(8, '5'), @(12, '5'), @(13, '6'), @(15, '6'), @(16, '8'), @(24, '8'), @(32, '8'))) {
+        foreach ($pair in @(@(0, '5'), @(6, '5'), @(7, '5'), @(8, '6'), @(11, '6'), @(12, '8'), @(13, '8'), @(16, '8'), @(24, '8'), @(32, '8'))) {
             Assert-Equal $pair[1] (Resolve-SubrenderWorkers $pair[0] 'on')
         }
-        Assert-Equal '8' (Resolve-SubrenderWorkers 12 'off')
+        Assert-Equal '8' (Resolve-SubrenderWorkers 4 'off')
     }
 
     Test-Case 'launch exports the recorder count and honors the final env.ini override' {
@@ -2171,10 +2171,10 @@ try {
             [Environment]::SetEnvironmentVariable('LARP_RECORDER_WORKERS', $null)
             $environmentOverrides = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
             foreach ($case in @(
-                @{ ThreadsAuto = 'on'; Logical = 12; Workers = '5' },
-                @{ ThreadsAuto = 'on'; Logical = 14; Workers = '6' },
+                @{ ThreadsAuto = 'on'; Logical = 4; Workers = '5' },
+                @{ ThreadsAuto = 'on'; Logical = 8; Workers = '6' },
                 @{ ThreadsAuto = 'on'; Logical = 20; Workers = '8' },
-                @{ ThreadsAuto = 'off'; Logical = 12; Workers = '8' }
+                @{ ThreadsAuto = 'off'; Logical = 4; Workers = '8' }
             )) {
                 [IO.File]::WriteAllText($optionsPath, "threads_auto = $($case.ThreadsAuto)")
                 $opt = (Read-TestOptions $optionsPath).Values
@@ -3573,7 +3573,7 @@ try {
                 Assert-Equal $expectedMi (Resolve-MimallocPurgeDelay $ram '')
                 Assert-Equal '50' (Resolve-MimallocPurgeDelay $ram '50')
                 foreach ($cores in $corePoints) {
-                    $expectedWorkers = if ($cores -le 12) { '5' } elseif ($cores -lt 16) { '6' } else { '8' }
+                    $expectedWorkers = if ($cores -ge 12) { '8' } elseif ($cores -ge 8) { '6' } else { '5' }
                     Assert-Equal $expectedWorkers (Resolve-SubrenderWorkers $cores 'on')
                 }
             }
@@ -3593,11 +3593,11 @@ try {
             @{ Model = '285K'; LPs = 24; Workers = '8' },
             @{ Model = '185H'; LPs = 22; Workers = '8' },
             @{ Model = '13400'; LPs = 16; Workers = '8' },
-            @{ Model = '245K'; LPs = 14; Workers = '6' },
+            @{ Model = '245K'; LPs = 14; Workers = '8' },
             @{ Model = '5800X / 9800X3D / 9850X3D'; LPs = 16; Workers = '8' },
             @{ Model = '5900X / 7900X3D'; LPs = 24; Workers = '8' },
             @{ Model = '9950X3D'; LPs = 32; Workers = '8' },
-            @{ Model = '5600X / 12400F'; LPs = 12; Workers = '5' }
+            @{ Model = '5600X / 12400F'; LPs = 12; Workers = '8' }
         )) {
             Assert-Equal "$($cpu.Model) $($cpu.Workers)" "$($cpu.Model) $(Resolve-SubrenderWorkers $cpu.LPs 'on')"
             Assert-Equal '8' (Resolve-SubrenderWorkers $cpu.LPs 'off')
@@ -5312,14 +5312,15 @@ try {
         }
 
         foreach ($cpu in @(
-            @{ Model = 'i5-12600K';         PCores = 6; PSmt = 2; ECores = 4;  LPs = 16; Hybrid = $true;  Workers = '5' },
-            @{ Model = 'i5-14600KF';        PCores = 6; PSmt = 2; ECores = 8;  LPs = 20; Hybrid = $true;  Workers = '5' },
-            @{ Model = 'Core Ultra 9 185H'; PCores = 6; PSmt = 2; ECores = 10; LPs = 22; Hybrid = $true;  Workers = '5' },
+            @{ Model = 'i5-12600K';         PCores = 6; PSmt = 2; ECores = 4;  LPs = 16; Hybrid = $true;  Workers = '8' },
+            @{ Model = 'i5-14600KF';        PCores = 6; PSmt = 2; ECores = 8;  LPs = 20; Hybrid = $true;  Workers = '8' },
+            @{ Model = 'Core Ultra 9 185H'; PCores = 6; PSmt = 2; ECores = 10; LPs = 22; Hybrid = $true;  Workers = '8' },
             @{ Model = 'Core Ultra 9 285H'; PCores = 6; PSmt = 1; ECores = 10; LPs = 16; Hybrid = $true;  Workers = '5' },
             @{ Model = 'Core Ultra 9 285K'; PCores = 8; PSmt = 1; ECores = 16; LPs = 24; Hybrid = $true;  Workers = '6' },
             @{ Model = 'i9-14900K';         PCores = 8; PSmt = 2; ECores = 16; LPs = 32; Hybrid = $true;  Workers = '8' },
+            @{ Model = '10 P-cores, no HT'; PCores = 10; PSmt = 1; ECores = 8; LPs = 18; Hybrid = $true;  Workers = '8' },
             @{ Model = 'Ryzen 7 9800X3D';   PCores = 8; PSmt = 2; ECores = 0;  LPs = 16; Hybrid = $false; Workers = '8' },
-            @{ Model = 'Ryzen 5 5600X';     PCores = 6; PSmt = 2; ECores = 0;  LPs = 12; Hybrid = $false; Workers = '5' }
+            @{ Model = 'Ryzen 5 5600X';     PCores = 6; PSmt = 2; ECores = 0;  LPs = 12; Hybrid = $false; Workers = '8' }
         )) {
             $topo = Resolve-ProcessorTopology (New-CoreDescriptors $cpu.PCores $cpu.PSmt $cpu.ECores)
             Assert-Equal $cpu.Hybrid $topo.IsHybrid

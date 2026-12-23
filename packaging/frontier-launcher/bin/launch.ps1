@@ -1160,20 +1160,19 @@ $env:LARP_SWAPCHAIN_BUFFERS = '3'
 $env:LARP_HELD_LATELY_64 = '1'
 $env:LARP_SINGLE_READ_STAND = '1'
 $env:LARP_XMA_SIMD = '1'
-# Subrender worker scaling: on hybrid CPUs, size from physical P-cores / P-LPs so
-# HIGHEST-priority recording workers do not spill onto slower E-cores or LP-E cores:
-# <=6P -> 5, 8P no-HT (Arrow Lake 265/275HX/285K) -> 6, >=8P with HT (16+ P-LPs) -> 8.
-# Uniform non-hybrid CPUs keep the exact logical-CPU rule (<=12 -> 5, 13-15 -> 6, 16+ -> 8).
+# Subrender worker scaling, the engine's rule (larp-core thread_policy.rs): count the fast
+# logical processors, the P-cores' on hybrid CPUs and all of them on uniform CPUs.
+# 12 or more -> 8, 8 to 11 -> 6, fewer -> 5; 10 or more physical P-cores -> 8.
 function Resolve-SubrenderWorkers([int]$logicalProcessors, [string]$threadsAuto, [int]$pCores = 0, [int]$pLogicalProcessors = 0, [bool]$isHybrid = $false) {
     if ($threadsAuto -eq 'off') { return '8' }
+    $fast = $logicalProcessors
     if ($isHybrid -and $pCores -gt 0) {
-        if ($pCores -le 6) { return '5' }
-        if ($pCores -ge 10 -or ($pCores -ge 8 -and $pLogicalProcessors -ge 16)) { return '8' }
-        return '6'
+        if ($pCores -ge 10) { return '8' }
+        $fast = $pLogicalProcessors
     }
-    if ($logicalProcessors -le 12) { return '5' }
-    if ($logicalProcessors -lt 16) { return '6' }
-    return '8'
+    if ($fast -ge 12) { return '8' }
+    if ($fast -ge 8) { return '6' }
+    return '5'
 }
 
 function Resolve-MimallocPurgeDelay([int64]$RamMb, [string]$Existing, [bool]$LowMemory = $false) {

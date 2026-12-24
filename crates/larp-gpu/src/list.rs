@@ -1691,6 +1691,8 @@ fn cut(this: This, wait: ValueWait) {
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::debug!(parts = list.earlier.len() + 2, "command lists: a list is cut at a wait for a memory value");
     }
+    #[cfg(feature = "diagnostics")]
+    fresh.census.attach(list.kind);
     if let Some(done) = list.host.replace(fresh) {
         if let Some(carried) = done.take_draw_state()
             && let Some(host) = list.host.as_deref()
@@ -1806,6 +1808,8 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
             "command lists: a host list ends at a bottom-of-pipe write a queue may wait for"
         );
     }
+    #[cfg(feature = "diagnostics")]
+    fresh.census.attach(list.kind);
     if let Some(done) = list.host.replace(fresh) {
         if let Some(carried) = done.take_draw_state()
             && let Some(host) = list.host.as_deref()
@@ -2097,6 +2101,8 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
                 let mut state = Box::new(crate::draw::State::default());
                 state.set_pipeline(pipeline);
                 list.attach_draw_state(state);
+                #[cfg(feature = "diagnostics")]
+                list.census.attach(kind);
                 Some(Box::new(list))
             }
             Err(e) => {
@@ -2222,6 +2228,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let started = std::time::Instant::now();
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
+        #[cfg(feature = "diagnostics")]
+        host.census.attach(list.kind);
         crate::cardzones::own(host, crate::cardzones::START);
         host.reset_draw_state(pipeline, spare_state);
         #[cfg(feature = "diagnostics")]
@@ -2988,6 +2996,8 @@ pub(crate) fn copy_into_block(
     list.bump_indirect_epoch();
     if let Some([to_barrier, _]) = bracket {
         crate::barriers::flush(list);
+        #[cfg(feature = "diagnostics")]
+        crate::compute_census::layer(list, &[to_barrier], "copy into a readback block");
         crate::barriers::record_textures(&list.list, &[to_barrier]);
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
@@ -3010,6 +3020,8 @@ pub(crate) fn copy_into_block(
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
     if let Some([_, from_barrier]) = bracket {
+        #[cfg(feature = "diagnostics")]
+        crate::compute_census::layer(list, &[from_barrier], "copy into a readback block");
         crate::barriers::record_textures(&list.list, &[from_barrier]);
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
@@ -3140,6 +3152,10 @@ extern "system" fn resolve(
         let _scope = list.recording_scope();
         list.uses(dst, &to, RESOLVE_DEST);
         list.uses(src, &from, RESOLVE_SOURCE);
+        #[cfg(feature = "diagnostics")]
+        crate::compute_census::hit(list, crate::compute_census::N::Resolves, || {
+            format!("resolve, format {format}, {}", crate::compute_census::texture(&to))
+        });
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
@@ -3346,6 +3362,12 @@ extern "system" fn clear_rtv(
     });
     #[cfg(feature = "diagnostics")]
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
+    #[cfg(feature = "diagnostics")]
+    crate::compute_census::hit(list, crate::compute_census::N::TargetClears, || {
+        // SAFETY: a live resource.
+        let d = unsafe { texture.GetDesc() };
+        format!("ClearRenderTargetView, format {} {}x{}", d.Format.0, d.Width, d.Height)
+    });
     const RENDER_TARGET: u32 = 0x4;
     let rtv = host.rtv_with_bounds(0, Some(texture), Some(bounds), record.desc().as_ref());
     let _scope = list.recording_scope();
@@ -3398,6 +3420,12 @@ extern "system" fn clear_dsv(
     #[cfg(feature = "diagnostics")]
     crate::passrec::clear(list, record.resource as usize, || {
         format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
+    });
+    #[cfg(feature = "diagnostics")]
+    crate::compute_census::hit(list, crate::compute_census::N::TargetClears, || {
+        // SAFETY: a live resource.
+        let d = unsafe { texture.GetDesc() };
+        format!("ClearDepthStencilView, format {} {}x{}", d.Format.0, d.Width, d.Height)
     });
     const DEPTH_WRITE: u32 = 0x10;
     let _scope = list.recording_scope();
@@ -3515,6 +3543,12 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
     if let Some(host) = host_list(this) {
+        #[cfg(feature = "diagnostics")]
+        if matches!(kind, crate::query::OCCLUSION | crate::query::BINARY_OCCLUSION) {
+            crate::compute_census::hit(host, crate::compute_census::N::Queries, || {
+                format!("BeginQuery, type {kind}, index {index}")
+            });
+        }
         crate::query::begin(host, heap, kind, index);
     }
 }

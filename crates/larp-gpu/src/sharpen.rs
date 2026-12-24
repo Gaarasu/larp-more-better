@@ -738,6 +738,10 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, target: Ou
     let Output { title, hdr, prepared } = target;
     let Some(Prepared { device, pass, mode, root, pipeline, input, desc, strength }) = prepared else { return };
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&title) }) else { return };
+    #[cfg(feature = "diagnostics")]
+    crate::compute_census::hit(list, crate::compute_census::N::Sharpens, || {
+        format!("sharpening, output format {} {}x{}", desc.Format.0, desc.Width, desc.Height)
+    });
     let direct = input.direct;
     let copy = input.texture;
     let (width, height) = (desc.Width as u32, desc.Height);

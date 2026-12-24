@@ -1464,6 +1464,10 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let Some(epoch) = capture_epoch() else {
         return;
     };
+    #[cfg(feature = "diagnostics")]
+    crate::compute_census::hit(list, crate::compute_census::N::FrameGenInputs, || {
+        format!("frame generation's inputs, render {:?}", d.render)
+    });
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         pending_input(epoch, title_list, None);

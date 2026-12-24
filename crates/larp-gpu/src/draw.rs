@@ -8482,6 +8482,8 @@ impl State {
         if x == 0 || y == 0 || z == 0 {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::compute_census::add(list, crate::compute_census::N::Dispatches, 1);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             note_dropped();
             #[cfg(feature = "diagnostics")]
@@ -9621,6 +9623,10 @@ impl State {
         if x == 0 {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::compute_census::hit(list, crate::compute_census::N::Meshes, || {
+            format!("mesh dispatch, pipeline and shader {:x?}", crate::pipeline::indirect_drop_identity(self.pipeline as This))
+        });
         if self.masked_out() {
             return;
         }
@@ -13100,6 +13106,10 @@ impl State {
         if vertices == 0 || instances == 0 {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::compute_census::hit(list, crate::compute_census::N::Draws, || {
+            format!("draw, pipeline and shader {:x?}", crate::pipeline::indirect_drop_identity(self.pipeline as This))
+        });
         if self.masked_out() {
             return;
         }
@@ -13582,6 +13592,10 @@ impl State {
         if indices == 0 || instances == 0 {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::compute_census::hit(list, crate::compute_census::N::Draws, || {
+            format!("indexed draw, pipeline and shader {:x?}", crate::pipeline::indirect_drop_identity(self.pipeline as This))
+        });
         if self.masked_out() {
             return;
         }
@@ -13852,6 +13866,17 @@ impl State {
         }
         use crate::list::indirect_drops::Reason;
         let pipeline = self.pipeline as This;
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::compute_census::{N, add, hit};
+            // D3D12_INDIRECT_ARGUMENT_TYPE: 2 dispatch, 10 mesh dispatch.
+            let what = || format!("indirect type {kind}, shader {:x?}", crate::pipeline::indirect_drop_identity(pipeline));
+            match kind {
+                2 => add(list, N::Dispatches, 1),
+                10 => hit(list, N::Meshes, what),
+                _ => hit(list, N::Draws, what),
+            }
+        }
         let flicker = (kind != 2).then(crate::flicker::Draw::begin).flatten();
         let dropped = |reason| {
             if let Some(flicker) = &flicker {

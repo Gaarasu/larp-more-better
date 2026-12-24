@@ -254,6 +254,11 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::compute_census::layer(last, &to, "copy back behind the lists");
+        crate::compute_census::layer(last, &from, "copy back behind the lists");
+    }
     let list = last.record_behind(|list| {
         // Fuse pre-copy texture + buffer barriers into one Barrier call (and
         // post-copy barriers into one) on `ID3D12GraphicsCommandList7`.

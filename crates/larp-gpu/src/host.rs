@@ -3260,6 +3260,8 @@ pub(crate) struct HostList {
     pub(crate) store_prov_compute_uav_clean: std::sync::atomic::AtomicBool,
     #[cfg(feature = "diagnostics")]
     depth_twin_census: DepthTwinCensus,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) census: crate::compute_census::List,
     pub(crate) has_pending_barriers: std::sync::atomic::AtomicBool,
     pub(crate) has_deferred_gfx: std::sync::atomic::AtomicBool,
     /// Fused single-recorder guard protecting `Deferred`, `Scratch`, `Named`,
@@ -11331,6 +11333,8 @@ impl Host {
                 store_prov_compute_uav_clean: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "diagnostics")]
                 depth_twin_census: DepthTwinCensus::default(),
+                #[cfg(feature = "diagnostics")]
+                census: Default::default(),
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 has_deferred_gfx: std::sync::atomic::AtomicBool::new(false),
                 recorder: crate::list::FusedRecorder::new(HostRecording::default()),
@@ -15587,6 +15591,10 @@ impl Host {
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
+        #[cfg(feature = "diagnostics")]
+        if let Some(list) = runs.iter().find(|l| l.census.compute()) {
+            crate::compute_census::add(list, crate::compute_census::N::Submissions, 1);
+        }
         let mut batch = BATCH_POOL.with(|b| std::mem::take(&mut *b.borrow_mut()));
         let flicker = if crate::flicker::enabled() {
             crate::flicker_indirect::Submission::new(this_submission, runs).map(std::sync::Arc::new)
@@ -16212,6 +16220,8 @@ impl Host {
                 }
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
+                #[cfg(feature = "diagnostics")]
+                list.census_submitted();
                 list.layouts_submitted();
                 lists.push(Some((&*list.list).clone()));
                 if crate::mini_pix::stamps_waiting() {
@@ -17612,6 +17622,8 @@ impl HostList {
         crate::mini_pix::list_reopened(self.id());
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.card_budget_zero_at_close.store(false, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        self.census.clear();
         if crate::uber_guard::enabled() {
             *self.uber.lock().unwrap_or_else(|e| e.into_inner()) = UberRecording::default();
             self.uber_untracked.store(false, Ordering::Relaxed);
@@ -18000,6 +18012,43 @@ impl HostList {
         }
     }
 
+    /// Census of a title compute list at submission, ahead of
+    /// [`HostList::layouts_submitted`]: the textures its barriers name whose
+    /// published layout a compute list could not state as the before side.
+    #[cfg(feature = "diagnostics")]
+    fn census_submitted(&self) {
+        use crate::compute_census::{self as census, Layout, N};
+        if !self.census.compute() {
+            return;
+        }
+        census::add(self, N::Lists, 1);
+        let rec = self.rec_ref(false);
+        for (i, (copy, sub, _, _)) in rec.entries.iter().enumerate() {
+            let first = !rec.entries[..i].iter().any(|e| std::sync::Arc::ptr_eq(&e.0, copy) && e.1 == *sub);
+            if !first || self.census.was_discarded(copy.texture.as_raw() as usize) {
+                continue;
+            }
+            let shape = copy.shape();
+            let total = shape[0].saturating_mul(shape[1]).saturating_mul(shape[2]);
+            let published = (0..total)
+                .filter(|&s| crate::barriers::subresource_in_range(shape, *sub, s))
+                .filter_map(|s| copy.layout_of(s))
+                .find(|&l| census::layout(l) != Layout::Compute);
+            let Some(published) = published else { continue };
+            let n = if census::layout(published) == Layout::Graphics { N::FoundGraphics } else { N::FoundDirect };
+            census::hit(self, n, || format!("published layout {published} at submission, {}", census::texture(copy)));
+            if published == census::DIRECT_GENERIC_READ {
+                census::add(self, N::FoundGenericRead, 1);
+            }
+        }
+    }
+
+    /// Whether a barrier entry of this list names the host texture `texture`.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn census_names(&self, texture: *mut core::ffi::c_void) -> bool {
+        self.rec_ref(true).entries.iter().any(|e| e.0.texture.as_raw() == texture)
+    }
+
     /// The host layout `copy` is in at this point of the list's recording:
     /// the layouts the lists submitted so far left it in
     /// ([`crate::resource::HostTexture::layouts`]) with this list's own
@@ -18107,6 +18156,12 @@ impl HostList {
     fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let Some(rest) = copy.rest() else { return };
         let wanted = legal_for(copy.flags(), wanted);
+        #[cfg(feature = "diagnostics")]
+        if !crate::compute_census::state_legal(wanted) {
+            crate::compute_census::hit(self, crate::compute_census::N::OwnUse, || {
+                format!("layer's own texture, state {wanted:#x}, {}", crate::compute_census::texture(copy))
+            });
+        }
         let to = if wanted & !rest == 0 { rest } else { wanted };
         let from = {
             let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
@@ -18254,6 +18309,10 @@ impl HostList {
             crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         }
         let Some(plane) = plane else { return };
+        #[cfg(feature = "diagnostics")]
+        crate::compute_census::hit(self, crate::compute_census::N::PlanePasses, || {
+            format!("twin_out, {}", crate::compute_census::texture(depth))
+        });
         if !copied {
             self.holds_twin(twin);
             {
@@ -18273,6 +18332,8 @@ impl HostList {
         let mut heaps_kept = false;
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
+            #[cfg(feature = "diagnostics")]
+            crate::compute_census::layer(self, &[write, back], "depth plane pass");
             crate::barriers::record_textures7(&self.list7, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
             heaps_kept = self.plane_pass(&depth.texture, &plane.texture, ring.as_ref());
@@ -18486,6 +18547,10 @@ impl HostList {
         if fills.is_empty() {
             return None;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::compute_census::hit(self, crate::compute_census::N::Prelude, || {
+            format!("prelude of {} fills, COPY_DEST to GENERIC_READ", fills.len())
+        });
         let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref() else {
             fail(format_args!("no host list for a prelude"));
         };

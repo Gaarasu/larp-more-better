@@ -3380,6 +3380,15 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         frame_ms,
     );
     record_dispatched_sizes(render, upscale);
+    #[cfg(feature = "diagnostics")]
+    crate::list::with_state(title_list, |list, _| {
+        use crate::compute_census::{N, hit};
+        let what = || format!("upscaler dispatch, render {render:?}, output {upscale:?}");
+        hit(list, N::Upscales, what);
+        if ctx.rr {
+            hit(list, N::Reconstructions, what);
+        }
+    });
     crate::list::with_state(title_list, |list, _| crate::barriers::flush(list));
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list, if force_reset { reset_req } else { 0 });

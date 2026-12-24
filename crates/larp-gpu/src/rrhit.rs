@@ -1056,6 +1056,8 @@ pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f3
     if !wanted() || !crate::dlss::rr_active() || crate::rrraw::replaces_snapshot() {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    crate::compute_census::hit(list, crate::compute_census::N::HitSnapshots, || format!("source {source:#x}"));
     if source == 0 {
         note_lookup_none(frame);
         invalidate_for_frame(frame);

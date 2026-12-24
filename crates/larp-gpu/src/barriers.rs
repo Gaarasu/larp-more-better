@@ -1215,6 +1215,10 @@ pub(crate) struct Read {
     /// Whether a kept entry orders execute-indirect after it
     /// ([`Global::orders_indirect`]).
     pub(crate) orders_indirect: bool,
+    /// Census: layouts of the read-to-read entries left out that a compute
+    /// list could not name.
+    #[cfg(feature = "diagnostics")]
+    dropped_reads: Vec<u32>,
     /// Kept entries given the clamp's read ([`Read::widen`]).
     widened: u32,
     /// Kept entries given any access ([`Read::host_access`]).
@@ -1289,6 +1293,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.guide_discard_flag = None;
     #[cfg(feature = "diagnostics")]
     {
+        read.dropped_reads.clear();
         read.told.clear();
         read.ranged_named.clear();
     }
@@ -1619,6 +1624,10 @@ impl Read {
             let [before, after] = texture_sides(r.layout, r.access, r.sync, depth_unordered);
             let twin_copy = twin.and_then(|_| twin_barrier_actions(r.layout[0], r.layout[1], r.flags).1);
             if is_noop_rar_texture(before.0, after.0, r.flags, twin_copy.is_some()) {
+                #[cfg(feature = "diagnostics")]
+                if crate::compute_census::layout(before.0) != crate::compute_census::Layout::Compute {
+                    self.dropped_reads.push(before.0);
+                }
                 return;
             }
             let mut after = after;
@@ -3297,6 +3306,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
+        #[cfg(feature = "diagnostics")]
+        census_title(list, read);
         let has_zeros = !read.zeroed.is_empty() || !read.copied.is_empty();
         let refine = crate::perf_flags::deep_barriers() && !has_zeros;
         capture_prior_before_stated(list, read);
@@ -3369,6 +3380,36 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.promoted_clears.clear();
         read.orders_indirect
     })
+}
+
+/// Census of a title barrier call on a compute list, ahead of
+/// `HostList::stated_all`: its texture entries as the host would get them.
+#[cfg(feature = "diagnostics")]
+fn census_title(list: &HostList, read: &Read) {
+    use crate::compute_census::{self as census, N};
+    if !list.census.compute() {
+        return;
+    }
+    census::add(list, N::BarrierCalls, 1);
+    for &layout in &read.dropped_reads {
+        census::hit(list, N::DroppedReads, || format!("read to read in layout {layout}, not recorded"));
+        if layout == census::DIRECT_GENERIC_READ {
+            census::add(list, N::NamedGenericRead, 1);
+        }
+    }
+    for (i, t) in read.textures.iter().enumerate() {
+        let what = || match read.says.get(i).and_then(|&(at, _)| read.copies.get(at)) {
+            Some(copy) => format!("title barrier, {}", census::texture(copy)),
+            None => "title barrier".to_owned(),
+        };
+        census::barrier(list, true, t.layout, what);
+        if t.layout[0] == LAYOUT_UNDEFINED
+            && !read.textures[..i].iter().any(|e| e.resource() == t.resource())
+            && !list.census_names(t.resource())
+        {
+            list.census.discarded(t.resource() as usize);
+        }
+    }
 }
 
 /// Which textures receive zero-initialization when transitioned
@@ -4085,6 +4126,10 @@ fn zero_textures(list: &HostList, read: &mut Read, base_idx: usize) {
             if let Some(&(at, _)) = read.says.get(i)
                 && let Some(host_tex) = read.copies.get(at)
             {
+                #[cfg(feature = "diagnostics")]
+                crate::compute_census::hit(list, crate::compute_census::N::DiscardClears, || {
+                    format!("zero_textures, {}", crate::compute_census::texture(host_tex))
+                });
                 clear_range_cached(&list.list7, host_tex, t.sub);
             }
         }
@@ -4092,6 +4137,8 @@ fn zero_textures(list: &HostList, read: &mut Read, base_idx: usize) {
         if let Some(zeros) = zeros
             && !scratch.to_copy.is_empty()
         {
+            #[cfg(feature = "diagnostics")]
+            crate::compute_census::layer(list, &scratch.to_copy, "zeros by copy");
             record(&list.list7, &[], &scratch.to_copy);
             for (t, &pick_idx) in scratch.to_copy.iter().zip(&scratch.copied_picks) {
                 if let Some(&(at, _)) = read.says.get(pick_idx)
@@ -4103,6 +4150,8 @@ fn zero_textures(list: &HostList, read: &mut Read, base_idx: usize) {
             scratch.then.append(&mut scratch.from_copy);
         }
         if !scratch.then.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            crate::compute_census::layer(list, &scratch.then, "behind zeros");
             record(&list.list7, &[], &scratch.then);
         }
         list.widen_stated_entry_sync(base_idx, &scratch.widened_sync);
@@ -4542,6 +4591,14 @@ fn clear_ranges(mips: u32, slices: u32, sub: [u32; 6]) -> (std::ops::Range<u32>,
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
     if crate::t4::enabled() {
         list.t4_join_before_tex_barrier();
+    }
+    #[cfg(feature = "diagnostics")]
+    for state in [before, after] {
+        if state_layout(state) == LAYOUT_DIRECT_GENERIC_READ {
+            crate::compute_census::hit(list, crate::compute_census::N::StateGenericRead, || {
+                format!("title_transition, state {state:#x}, title resource {resource:#x}")
+            });
+        }
     }
     let record = TextureRecord {
         sync: [SYNC_ALL, SYNC_ALL],

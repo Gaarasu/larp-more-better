@@ -31,6 +31,8 @@ mod texheap;
 mod keptagain;
 mod ui_half;
 mod barriers;
+#[cfg(feature = "diagnostics")]
+mod compute_census;
 mod byteviews;
 mod pix;
 mod made;

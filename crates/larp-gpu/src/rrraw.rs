@@ -582,6 +582,8 @@ pub(crate) fn dispatched(list: &HostList, program: u64, lookup: Lookup<'_>, boot
     let Some(role) = state::role_of(program) else {
         return false;
     };
+    #[cfg(feature = "diagnostics")]
+    crate::compute_census::hit(list, crate::compute_census::N::RawDispatches, || format!("program {program:016x}"));
     if surfaces::captures(program)
         && let Some(key) = surface_capture_frame(boot, lookup)
     {

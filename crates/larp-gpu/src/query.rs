@@ -559,6 +559,10 @@ pub(crate) fn close(list: &crate::host::HostList) {
     if q.used == 0 && q.open.is_empty() {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    crate::compute_census::hit(list, crate::compute_census::N::QueryCloses, || {
+        format!("close of a list with {} query slots used, {} open", q.used, q.open.len())
+    });
     q.end_segment(list);
     list.queries().open.store(false, Ordering::Relaxed);
     for o in std::mem::take(&mut q.open) {

@@ -1468,6 +1468,10 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     crate::compute_census::hit(list, crate::compute_census::N::FrameGenInputs, || {
         format!("frame generation's inputs, render {:?}", d.render)
     });
+    if list.compute {
+        crate::queues::refused(crate::queues::Refused::GuideCapture);
+        return;
+    }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         pending_input(epoch, title_list, None);

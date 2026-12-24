@@ -126,6 +126,39 @@ pub(crate) fn signal_after_foreign_store(
     (ready, fallback)
 }
 
+/// The compute queue's switch is read once a process, so its hardware tests
+/// run in a process of their own, with the debug layer and GPU-based
+/// validation. In the test's own process: runs the test `name` (its full
+/// path, as `module_path!` gives it) there, and false. In that process:
+/// true.
+pub(crate) fn in_async_compute_child(name: &str) -> bool {
+    const CHILD: &str = "LARP_TEST_ASYNC_COMPUTE_CHILD";
+    // libtest names omit the crate prefix.
+    let name = name.split_once("::").expect("fully qualified test name").1;
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return true;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test executable"));
+    if cfg!(feature = "diagnostics") {
+        // The compute census counts only with the card's times.
+        child.env("LARP_CARD_TIMES", "1");
+    }
+    let output = child
+        .args(["--exact", name, "--include-ignored", "--nocapture", "--test-threads=1"])
+        .env(CHILD, name)
+        .env("LARP_ASYNC_COMPUTE", "1")
+        .env("LARP_D3D12_DEBUG", "1")
+        .env("LARP_D3D12_GBV", "1")
+        .env("LARP_ALIAS_SHARE", "1")
+        .output()
+        .expect("run the compute queue test's process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    println!("{stdout}\n{stderr}");
+    assert!(output.status.success() && stdout.contains("1 passed"), "{name}: {}", output.status);
+    false
+}
+
 pub(crate) fn adapter_name(host: &Host) -> String {
     let adapter = host
         .adapter

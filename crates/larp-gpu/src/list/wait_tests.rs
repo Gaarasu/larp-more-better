@@ -660,3 +660,47 @@ fn masks_the_observed_word_only() {
     };
     assert!(zero_reference.holds_for(u64::MAX));
 }
+
+/// With `LARP_ASYNC_COMPUTE`: a title compute list, and each part a wait
+/// cuts from it, records compute lists, and they run on the compute queue
+/// with no debug layer error.
+#[test]
+#[ignore = "requires D3D12"]
+fn a_cut_compute_list_keeps_its_parts_compute() {
+    if !crate::host::wait_test_support::in_async_compute_child(concat!(
+        module_path!(),
+        "::a_cut_compute_list_keeps_its_parts_compute"
+    )) {
+        return;
+    }
+    static ERROR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+    let host = host().expect("a D3D12 device with enhanced barriers");
+    println!("D3D12 adapter: {}", adapter_name(host));
+    assert!(crate::queues::async_compute(), "the switch is on in this process");
+    let callback =
+        crate::barriers::scope_hardware_test::Callback::listen(host, &ERROR).expect("the D3D12 debug layer");
+    static SATISFIED: GuestWords = GuestWords::new(1);
+    static OUT: GuestWords = GuestWords::new(0);
+
+    let producer = queue(COMPUTE_KIND);
+    let compute = list(COMPUTE_KIND, false);
+    let write: extern "system" fn(This, u64, u32, u32, u32) = unsafe { transmute(compute.slot(69)) };
+    let wait: extern "system" fn(This, u64, u32, u32, u32, u32) = unsafe { transmute(compute.slot(71)) };
+    write(compute.0, OUT.address(), 0x11, 0, 0);
+    wait(compute.0, SATISFIED.address(), EQUAL, 1, u32::MAX, 0);
+    write(compute.0, OUT.address() + 4, 0x22, 0, 0);
+    OUT.increment_after(&compute);
+    {
+        // SAFETY: the test owns the list, and nothing records into it now.
+        let guest = unsafe { &*compute.0.cast::<List>() };
+        assert!(!guest.earlier.is_empty(), "the list was cut");
+        assert!(guest.earlier.iter().all(|part| part.host.compute));
+        assert!(guest.host.as_deref().is_some_and(|host| host.compute));
+    }
+    let before = queue_state(host, COMPUTE).signalled;
+    submit(&producer, &compute);
+    check_runs_once(host, &OUT, "a cut compute list");
+    assert!(queue_state(host, COMPUTE).signalled > before, "it ran on the compute queue");
+    assert_eq!(OUT.word.load(Ordering::Acquire), 0x22_0000_0011);
+    callback.assert_clean();
+}

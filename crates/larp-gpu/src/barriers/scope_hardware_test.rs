@@ -20,10 +20,10 @@ use crate::host::{Host, HostList, host, wait_test_support};
 use crate::object::{S_OK, This};
 use crate::resource::{self, HostTexture};
 
-struct TitleTexture(IUnknown, Arc<HostTexture>);
+pub(crate) struct TitleTexture(IUnknown, pub(crate) Arc<HostTexture>);
 
 impl TitleTexture {
-    fn new(
+    pub(crate) fn new(
         format: DXGI_FORMAT,
         flags: D3D12_RESOURCE_FLAGS,
         mips: u16,
@@ -76,7 +76,7 @@ impl TitleTexture {
     /// The title's objects of `descs` at `addresses` of its alias pool, in
     /// no layout: all made before the first has a host copy, as the title
     /// does.
-    fn in_pool<const N: usize>(members: [(usize, &D3D12_RESOURCE_DESC1); N]) -> [Self; N] {
+    pub(crate) fn in_pool<const N: usize>(members: [(usize, &D3D12_RESOURCE_DESC1); N]) -> [Self; N] {
         members
             .map(|(address, desc)| Self::made_in_pool(address, desc))
             .map(|owner| {
@@ -104,7 +104,7 @@ impl TitleTexture {
         unsafe { IUnknown::from_raw(raw.cast_mut().cast()) }
     }
 
-    fn entry(&self, from: (u32, u32, u32), to: (u32, u32, u32), flags: u32) -> TextureRecord {
+    pub(super) fn entry(&self, from: (u32, u32, u32), to: (u32, u32, u32), flags: u32) -> TextureRecord {
         TextureRecord {
             sync: [from.0, to.0],
             access: [from.1, to.1],
@@ -117,7 +117,7 @@ impl TitleTexture {
     }
 }
 
-fn title_barrier(list: &HostList, entry: TextureRecord) {
+pub(super) fn title_barrier(list: &HostList, entry: TextureRecord) {
     title_barriers(list, &[entry]);
 }
 
@@ -156,9 +156,9 @@ unsafe extern "system" fn message(
     }
 }
 
-struct Callback(ID3D12InfoQueue1, u32, &'static AtomicI32);
+pub(crate) struct Callback(ID3D12InfoQueue1, u32, &'static AtomicI32);
 impl Callback {
-    fn listen(host: &Host, error: &'static AtomicI32) -> Option<Self> {
+    pub(crate) fn listen(host: &Host, error: &'static AtomicI32) -> Option<Self> {
         let queue = host.device.cast::<ID3D12InfoQueue1>().ok()?;
         error.store(-1, Relaxed);
         let mut cookie = 0;
@@ -174,7 +174,7 @@ impl Callback {
         Some(Self(queue, cookie, error))
     }
 
-    fn assert_clean(&self) {
+    pub(crate) fn assert_clean(&self) {
         assert_eq!(self.2.load(Relaxed), -1, "D3D12 validation message ID");
     }
 }
@@ -185,10 +185,10 @@ impl Drop for Callback {
 }
 
 /// A pool of parts of `POOL_PART` bytes that show the same pages.
-static POOL_PART: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static POOL_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static POOL_PART: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static POOL_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn parts_share(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
+pub(crate) fn parts_share(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
     let (base, part) = (POOL_AT.load(Relaxed), POOL_PART.load(Relaxed));
     out.extend(
         (from..to)
@@ -199,7 +199,7 @@ fn parts_share(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bo
 }
 
 /// The title places its pool at `base`, of `parts` parts.
-fn place_pool(base: usize, parts: usize) {
+pub(crate) fn place_pool(base: usize, parts: usize) {
     let (kind, flags, protect) = crate::regions::POOL;
     let len = parts * POOL_PART.load(Relaxed);
     crate::regions::reserved(base, len, kind, flags, protect, false);

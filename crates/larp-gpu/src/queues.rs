@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +74,125 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// The type of host queue [`COMPUTE`]. A second direct queue (the default)
+/// takes the host lists as they are made (all direct) and every resource
+/// state the layer moves textures to. With `LARP_ASYNC_COMPUTE` it is a
+/// compute queue: the compute queues' host lists, their preludes and the
+/// lists of the layer's own that go with them are made of that type
+/// (`crate::host::HostList::compute`), and the barriers recorded into them
+/// name no graphics stage, access or layout (`crate::barriers`). The waits
+/// between the queues are fence waits, which a compute queue takes as they
+/// are.
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if async_compute() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
+
+/// Whether the title's queue kind `title_kind` records compute host lists.
+pub(crate) fn compute_for(title_kind: u32) -> bool {
+    title_kind == 2 && async_compute()
+}
+
+/// `LARP_ASYNC_COMPUTE=1` (off by default): host queue [`COMPUTE`] is a
+/// compute queue. Decided once, before the host queues are made, and off
+/// with one line in the log where [`refusal`] names a reason.
+pub(crate) fn async_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if !parse_async_compute(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref()) {
+            return false;
+        }
+        match refusal(
+            one(),
+            crate::host::late(),
+            crate::heapahead::asked(std::env::var("LARP_HEAP_AHEAD").ok().as_deref()),
+            crate::t4::enabled(),
+        ) {
+            Some(why) => {
+                tracing::warn!("host queues: LARP_ASYNC_COMPUTE is off, {why}");
+                false
+            }
+            None => {
+                tracing::info!(
+                    "host queues: the title's compute queues' submissions run on a compute queue (LARP_ASYNC_COMPUTE)"
+                );
+                true
+            }
+        }
+    })
+}
+
+fn parse_async_compute(value: Option<&str>) -> bool {
+    value.is_some_and(|value| matches!(value.trim(), "1" | "on" | "true" | "yes"))
+}
+
+/// Why the compute queue cannot be had beside the other settings.
+/// `builds`: `LARP_T4_P78_BUILDS` or `LARP_ASYNC_BLAS`.
+fn refusal(one_queue: bool, late: bool, heap_ahead: bool, builds: bool) -> Option<&'static str> {
+    if one_queue {
+        Some("LARP_ONE_QUEUE=1 runs every submission on the graphics queue")
+    } else if !late {
+        Some("a timing run (LARP_GPU_TIMING) runs every submission on the graphics queue")
+    } else if heap_ahead {
+        Some("LARP_HEAP_AHEAD makes lists before their queue is known")
+    } else if builds {
+        Some("LARP_T4_P78_BUILDS and LARP_ASYNC_BLAS split lists into direct packets")
+    } else {
+        None
+    }
+}
+
+/// Work of a title compute list that a compute host list cannot hold, or a
+/// barrier it cannot state: counted, and said once each.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Refused {
+    Draw,
+    Mesh,
+    TargetClear,
+    Resolve,
+    Query,
+    PlanePass,
+    GuideCapture,
+    GraphicsBefore,
+    GraphicsAfter,
+    LegacyState,
+    DrawState,
+    ClearColor,
+    DirectLayout,
+}
+
+const REFUSED_KINDS: usize = Refused::DirectLayout as usize + 1;
+static REFUSED: [std::sync::atomic::AtomicU64; REFUSED_KINDS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; REFUSED_KINDS];
+
+/// What becomes of it.
+fn instead(what: Refused) -> &'static str {
+    match what {
+        Refused::GraphicsAfter => "a plain layout is named in its place",
+        Refused::GraphicsBefore => "the layout change is left out",
+        Refused::ClearColor => "the target gets zeros, not its clear color",
+        Refused::DirectLayout => "the texture is used as it stands",
+        _ => "it is left out",
+    }
+}
+
+/// One more `what` a compute list was asked for and cannot do as asked.
+#[cold]
+pub(crate) fn refused(what: Refused) {
+    if REFUSED[what as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        tracing::warn!(
+            ?what,
+            "async compute: a title compute list asks for something a compute list cannot do; {} \
+             (said once; the picture may differ; LARP_ASYNC_COMPUTE=0 turns the compute queue off)",
+            instead(what)
+        );
+    }
+}
+
+/// How often `what` was met since the start.
+#[cfg(test)]
+pub(crate) fn refused_count(what: Refused) -> u64 {
+    REFUSED[what as usize].load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The builds-only queue is independent of the two title queues.
 pub(crate) const T4_COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE =
@@ -491,7 +604,40 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_one_queue, parse_prelude_split, recent_compute};
+    use super::{parse_async_compute, parse_one_queue, parse_prelude_split, recent_compute, refusal};
+
+    #[test]
+    fn the_compute_queue_is_off_unless_asked_for() {
+        assert!(!parse_async_compute(None));
+        for off in ["", "0", "off", "false", "no", "2"] {
+            assert!(!parse_async_compute(Some(off)), "{off}");
+        }
+        for on in ["1", "on", "true", "yes", " 1 "] {
+            assert!(parse_async_compute(Some(on)), "{on}");
+        }
+        // Without the variable (a test run) everything is direct, as before.
+        if std::env::var_os("LARP_ASYNC_COMPUTE").is_none() {
+            assert_eq!(super::compute_type(), windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT);
+            assert!((0..4).all(|kind| !super::compute_for(kind)));
+        }
+    }
+
+    #[test]
+    fn the_compute_queue_is_refused_beside_what_it_cannot_serve() {
+        assert_eq!(refusal(false, true, false, false), None);
+        assert!(refusal(true, true, false, false).unwrap().contains("LARP_ONE_QUEUE"));
+        assert!(refusal(false, false, false, false).unwrap().contains("LARP_GPU_TIMING"));
+        assert!(refusal(false, true, true, false).unwrap().contains("LARP_HEAP_AHEAD"));
+        // Both forms of the pass: `order` leaves `heapahead::on` false, and
+        // makes direct lists the compute queue would be handed all the same.
+        for value in ["order", "ORDER", "1", "on"] {
+            assert!(crate::heapahead::asked(Some(value)), "{value}");
+        }
+        for value in [None, Some(""), Some("0"), Some("off")] {
+            assert!(!crate::heapahead::asked(value), "{value:?}");
+        }
+        assert!(refusal(false, true, false, true).unwrap().contains("LARP_ASYNC_BLAS"));
+    }
 
     #[test]
     fn async_prelude_split_requires_compute_within_four_frames() {

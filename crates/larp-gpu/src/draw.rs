@@ -5937,6 +5937,11 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.host_input.clear();
+        // The rest is the graphics stages' state, which a compute list has
+        // none of and cannot set.
+        if list.compute {
+            return;
+        }
         if self.topology_set {
             emit_topology_dedup(list, &mut self.sent, self.topology);
         }
@@ -9627,6 +9632,10 @@ impl State {
         crate::compute_census::hit(list, crate::compute_census::N::Meshes, || {
             format!("mesh dispatch, pipeline and shader {:x?}", crate::pipeline::indirect_drop_identity(self.pipeline as This))
         });
+        if list.compute {
+            crate::queues::refused(crate::queues::Refused::Mesh);
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -13110,6 +13119,10 @@ impl State {
         crate::compute_census::hit(list, crate::compute_census::N::Draws, || {
             format!("draw, pipeline and shader {:x?}", crate::pipeline::indirect_drop_identity(self.pipeline as This))
         });
+        if list.compute {
+            crate::queues::refused(crate::queues::Refused::Draw);
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -13596,6 +13609,10 @@ impl State {
         crate::compute_census::hit(list, crate::compute_census::N::Draws, || {
             format!("indexed draw, pipeline and shader {:x?}", crate::pipeline::indirect_drop_identity(self.pipeline as This))
         });
+        if list.compute {
+            crate::queues::refused(crate::queues::Refused::Draw);
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -13876,6 +13893,11 @@ impl State {
                 10 => hit(list, N::Meshes, what),
                 _ => hit(list, N::Draws, what),
             }
+        }
+        // D3D12_INDIRECT_ARGUMENT_TYPE 2: a dispatch, which a compute list holds.
+        if list.compute && kind != 2 {
+            crate::queues::refused(if kind == 10 { crate::queues::Refused::Mesh } else { crate::queues::Refused::Draw });
+            return false;
         }
         let flicker = (kind != 2).then(crate::flicker::Draw::begin).flatten();
         let dropped = |reason| {
@@ -16119,7 +16141,23 @@ fn map_topology(topology: u32) -> i32 {
     host as i32
 }
 
+/// A title call that sets state of the graphics stages: whether `list` is a
+/// compute list, which holds none. Left out there, counted and said.
+#[inline]
+fn no_graphics_state(list: &HostList, _call: &str) -> bool {
+    if !list.compute {
+        return false;
+    }
+    crate::queues::refused(crate::queues::Refused::DrawState);
+    #[cfg(feature = "diagnostics")]
+    crate::compute_census::hit(list, crate::compute_census::N::DrawStates, || _call.to_string());
+    true
+}
+
 fn emit_topology_dedup(list: &HostList, sent: &mut Sent, topology: u32) {
+    if no_graphics_state(list, "topology") {
+        return;
+    }
     let host = map_topology(topology);
     if let Some(fast) = sent.fast_mut()
         && !fast.check_and_update_topology(host)
@@ -16139,6 +16177,9 @@ fn emit_targets_dedup(
     dsv_key: Option<v2_bind::OmDepthKey>,
     cacheable: bool,
 ) {
+    if no_graphics_state(list, "render targets") {
+        return;
+    }
     if let Some(fast) = sent.fast_mut() {
         if cacheable && rtvs.len() <= v2_bind::MAX_RTVS && rtv_keys.len() == rtvs.len() {
             if !fast.check_and_update_om(rtv_keys, dsv_key) {
@@ -16183,21 +16224,33 @@ fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
 }
 
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+    if no_graphics_state(list, "viewports") {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
+    if no_graphics_state(list, "scissors") {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
+    if no_graphics_state(list, "blend factor") {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
+    if no_graphics_state(list, "stencil reference") {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.
@@ -16205,6 +16258,9 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
+    if no_graphics_state(list, "depth bounds") {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")

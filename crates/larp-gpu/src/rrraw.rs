@@ -584,6 +584,10 @@ pub(crate) fn dispatched(list: &HostList, program: u64, lookup: Lookup<'_>, boot
     };
     #[cfg(feature = "diagnostics")]
     crate::compute_census::hit(list, crate::compute_census::N::RawDispatches, || format!("program {program:016x}"));
+    if list.compute {
+        crate::queues::refused(crate::queues::Refused::GuideCapture);
+        return false;
+    }
     if surfaces::captures(program)
         && let Some(key) = surface_capture_frame(boot, lookup)
     {

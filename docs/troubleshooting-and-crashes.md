@@ -31,6 +31,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   2. `set LARP_BYTE_VIEWS=0` — buffer views by element instead of the 1.620 byte-offset views.
   3. `set LARP_SHADER_REPLACE=0` — no replacement shaders (first start rebuilds the affected pipelines).
   Then `series-s.cmd`. The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal.
+- **With `LARP_ASYNC_COMPUTE` set:** unset it first and see whether the removal (`0x887A0005` or `0x887A0006`) still happens.
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - If a cache rebuild is needed, close the runtime and clear its active `cache-v06\` folder.

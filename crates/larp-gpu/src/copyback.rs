@@ -247,6 +247,9 @@ pub(crate) fn behind(
     let mut to = Vec::new();
     let mut from = Vec::new();
     for copy in &sources {
+        if last.compute {
+            copy.layouts().into_iter().for_each(|(_, layout)| crate::barriers::found_on(true, layout));
+        }
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);

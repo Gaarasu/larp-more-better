@@ -89,8 +89,8 @@
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
     D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_DIMENSION,
-    D3D12_TEXTURE_BARRIER, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7,
-    ID3D12Resource,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_TEXTURE_BARRIER, ID3D12DescriptorHeap, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -596,6 +596,197 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     (layout, access, sync)
 }
 
+// What a compute list can name (`crate::queues::async_compute`). The rules of
+// the sides are ported from Vodka (GPL-3.0); the layout rules are ours.
+const COMPUTE_SYNCS: u32 = SYNC_ALL
+    | SYNC_COMPUTE_SHADING
+    | SYNC_RAYTRACING
+    | SYNC_COPY
+    | SYNC_EXECUTE_INDIRECT
+    | SYNC_ALL_SHADING
+    | SYNC_NON_PIXEL_SHADING
+    | SYNC_EMIT_RTAS_POSTBUILD_INFO
+    | SYNC_CLEAR_UAV
+    | SYNC_BUILD_RTAS
+    | SYNC_COPY_RTAS
+    | SYNC_SPLIT;
+const COMPUTE_ACCESSES: u32 = ACCESS_CONSTANT_BUFFER
+    | ACCESS_UNORDERED_ACCESS
+    | ACCESS_SHADER_RESOURCE
+    | ACCESS_INDIRECT_ARGUMENT
+    | ACCESS_COPY_DEST
+    | ACCESS_COPY_SOURCE
+    | ACCESS_RTAS_READ
+    | ACCESS_RTAS_WRITE;
+
+/// One side's sync and access on a compute list; unchanged where both are
+/// already inside what it can name. A graphics stage beside an access that
+/// stays is taken by compute shading.
+///
+/// A side with graphics accesses only has nothing left to name and becomes
+/// ALL / COMMON, not NONE / NO_ACCESS. NONE chains with no other barrier: a
+/// compute list that writes a resource, hands it to a graphics stage and
+/// later takes it back (two barriers, the middle state the graphics one)
+/// would read it with nothing ordered behind the write. ALL keeps that
+/// chain, and orders the earlier work of the list before everything after
+/// it. (The graphics queue's use itself is ordered by the queues' fences.)
+const fn compute_side(sync: u32, access: u32) -> (u32, u32) {
+    if access != ACCESS_COMMON && access != ACCESS_NO_ACCESS && access & COMPUTE_ACCESSES == 0 {
+        // (A split half keeps SPLIT, so that the halves still pair.)
+        let sync = if sync == SYNC_SPLIT { SYNC_SPLIT } else { SYNC_ALL };
+        return (sync, ACCESS_COMMON);
+    }
+    let access = if access == ACCESS_NO_ACCESS { access } else { access & COMPUTE_ACCESSES };
+    let mut kept = sync & COMPUTE_SYNCS;
+    if sync & !COMPUTE_SYNCS != 0 && kept & (SYNC_ALL | SYNC_SPLIT) == 0 {
+        kept |= SYNC_COMPUTE_SHADING;
+    }
+    (kept, access)
+}
+
+/// The layout a compute list names on the side a barrier leaves a texture
+/// in: a DIRECT_QUEUE layout (18 to 23) becomes the plain layout with the
+/// same access, a layout of the graphics stages the common one.
+const fn compute_layout_after(layout: u32) -> u32 {
+    match layout {
+        LAYOUT_UNDEFINED
+        | LAYOUT_KEEP
+        | LAYOUT_COMMON
+        | LAYOUT_GENERIC_READ
+        | LAYOUT_UNORDERED_ACCESS
+        | LAYOUT_SHADER_RESOURCE
+        | LAYOUT_COPY_SOURCE
+        | LAYOUT_COPY_DEST
+        // The COMPUTE_QUEUE layouts.
+        | 24..=29 => layout,
+        LAYOUT_DIRECT_GENERIC_READ => LAYOUT_GENERIC_READ,
+        LAYOUT_DIRECT_UNORDERED_ACCESS => LAYOUT_UNORDERED_ACCESS,
+        LAYOUT_DIRECT_SHADER_RESOURCE => LAYOUT_SHADER_RESOURCE,
+        LAYOUT_DIRECT_COPY_SOURCE => LAYOUT_COPY_SOURCE,
+        // DIRECT_QUEUE_COPY_DEST.
+        23 => LAYOUT_COPY_DEST,
+        _ => LAYOUT_COMMON,
+    }
+}
+
+/// Whether a compute list can state `layout`.
+const fn compute_names(layout: u32) -> bool {
+    compute_layout_after(layout) == layout
+}
+
+/// A global barrier as a compute list takes it: both sides by
+/// [`compute_side`], and a pair D3D12 refuses in a global barrier
+/// ([`Global::global_takes`]) as any access before and after. The filtering
+/// can make such a pair of a legal one (a side that lost its access), and a
+/// texture barrier's pair, left out of the list, was never one of a global's.
+fn compute_global(mut g: Global) -> Global {
+    let (s0, a0) = compute_side(g.sync[0], g.access[0]);
+    let (s1, a1) = compute_side(g.sync[1], g.access[1]);
+    g.sync = [s0, s1];
+    g.access = [a0, a1];
+    let mut g = sanitize_global(g);
+    // (NONE on both sides orders nothing and is not passed on.)
+    if g.sync != [SYNC_NONE, SYNC_NONE] && !g.global_takes() {
+        g.access = [ACCESS_COMMON, ACCESS_COMMON];
+    }
+    sanitize_global(g)
+}
+
+const fn compute_buffer(mut b: Buffer) -> Buffer {
+    let (s0, a0) = compute_side(b.sync[0], b.access[0]);
+    let (s1, a1) = compute_side(b.sync[1], b.access[1]);
+    b.sync = [s0, s1];
+    b.access = [a0, a1];
+    b
+}
+
+/// `t` as a compute list records it, or `None` where it cannot: the layout
+/// it is in is one the list cannot name, or it goes back to one (the second
+/// barrier of a pair of the layer's, [`around`], whose first was left out, so
+/// the texture is not in the layout this one names). A title barrier's after
+/// side is replaced before it gets here (`Read::texture`); a texture taken
+/// into use, out of UNDEFINED, has its after layout replaced.
+const fn compute_texture(mut t: Texture) -> Option<Texture> {
+    if !compute_names(t.layout[0]) || (t.layout[0] != LAYOUT_UNDEFINED && !compute_names(t.layout[1])) {
+        return None;
+    }
+    let (s0, a0) = compute_side(t.sync[0], t.access[0]);
+    let (s1, a1) = compute_side(t.sync[1], t.access[1]);
+    t.sync = [s0, s1];
+    t.access = [a0, a1];
+    t.layout[1] = compute_layout_after(t.layout[1]);
+    Some(t)
+}
+
+/// Whether `list` is a compute list. The list is asked only where compute
+/// lists exist at all.
+#[inline]
+fn on_compute(list: &ID3D12GraphicsCommandList7) -> bool {
+    // SAFETY: a plain query of a live list.
+    crate::queues::async_compute() && unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE
+}
+
+#[derive(Default)]
+struct ComputeScratch {
+    globals: Vec<Global>,
+    buffers: Vec<Buffer>,
+    textures: Vec<Texture>,
+}
+
+impl ComputeScratch {
+    /// The call's barriers as a compute list takes them. A texture barrier
+    /// it cannot state is left out, its ordering kept as a global barrier: no
+    /// layout the texture is not in is named.
+    fn filter(&mut self, globals: &[Global], buffers: &[Buffer], textures: &[Texture]) {
+        self.globals.clear();
+        self.buffers.clear();
+        self.textures.clear();
+        self.globals.extend_from_slice(globals);
+        self.buffers.extend(buffers.iter().map(|&b| sanitize_buffer(compute_buffer(b))));
+        for &t in textures {
+            match compute_texture(t) {
+                Some(t) => self.textures.push(sanitize_texture(t)),
+                None => {
+                    crate::queues::refused(crate::queues::Refused::GraphicsBefore);
+                    self.globals.push(Global { sync: t.sync, access: t.access });
+                }
+            }
+        }
+        for g in &mut self.globals {
+            *g = compute_global(*g);
+        }
+        // (NONE on both sides, ordering nothing before anything: not passed.
+        // A side that lost its accesses is ALL, so none of those goes here.)
+        self.globals.retain(|g| g.sync != [SYNC_NONE, SYNC_NONE]);
+        self.buffers.retain(|b| b.sync != [SYNC_NONE, SYNC_NONE]);
+    }
+}
+
+/// One call's barriers on a compute list ([`ComputeScratch::filter`]). The
+/// vectors are kept by the thread, so a recording thread allocates nothing
+/// here once they have grown.
+fn record_compute(list7: &ID3D12GraphicsCommandList7, globals: &[Global], buffers: &[Buffer], textures: &[Texture]) {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<ComputeScratch> = Default::default();
+    }
+    SCRATCH.with_borrow_mut(|scratch| {
+        scratch.filter(globals, buffers, textures);
+        // Global and buffer barriers go in calls of their own where there
+        // are both, which orders more, not less.
+        let ComputeScratch { globals, buffers, textures } = scratch;
+        if buffers.is_empty() {
+            if !globals.is_empty() || !textures.is_empty() {
+                emit_globals_and_textures(list7, globals, textures);
+            }
+        } else {
+            if !globals.is_empty() {
+                emit_globals_and_textures(list7, globals, &[]);
+            }
+            emit_buffers_and_textures(list7, buffers, textures);
+        }
+    });
+}
+
 /// Maps both sides of a title texture barrier. Only when exactly one side is
 /// `LAYOUT_UNDEFINED` does the spec require `ACCESS_NO_ACCESS` on that side;
 /// `UNDEFINED -> UNDEFINED` is an access-only memory barrier and preserves
@@ -645,7 +836,8 @@ pub(crate) fn state_layout(state: u32) -> u32 {
         0x2000 => LAYOUT_RESOLVE_SOURCE,
         0x100_0000 => LAYOUT_SHADING_RATE_SOURCE,
         // Several read states together: with the depth read, the direct
-        // queue's (every host queue is one), which holds it.
+        // queue's GENERIC_READ, which holds it. (A compute list cannot name
+        // that layout: `compute_names`.)
         state if state & 0x20 != 0 => LAYOUT_DIRECT_GENERIC_READ,
         _ => LAYOUT_GENERIC_READ,
     }
@@ -662,6 +854,15 @@ pub(crate) fn holds(layout: u32, access: u32) -> bool {
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23 | 24 | 29),
         ACCESS_UNORDERED_ACCESS => matches!(layout, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS),
         _ => false,
+    }
+}
+
+/// A compute list about to use a texture published in `layout`: a
+/// DIRECT_QUEUE layout (18 to 23), which [`holds`] may take as it is, is one
+/// a compute queue has no access in. Counted and said; nothing changes.
+pub(crate) fn found_on(compute: bool, layout: u32) {
+    if compute && matches!(layout, 18..=23) {
+        crate::queues::refused(crate::queues::Refused::DirectLayout);
     }
 }
 
@@ -939,6 +1140,9 @@ pub(crate) fn record_buffers_and_textures(
 ) {
     if buffers.is_empty() && textures.is_empty() {
         return;
+    }
+    if on_compute(list7) {
+        return record_compute(list7, &[], buffers, textures);
     }
     if buffers.iter().all(buffer_legal) && textures.iter().all(texture_legal) {
         emit_buffers_and_textures(list7, buffers, textures);
@@ -1260,6 +1464,8 @@ pub(crate) struct Read {
     /// The call is on a direct list, the only kind a target can be cleared
     /// on.
     direct: bool,
+    /// Whether that list is a compute list (`HostList::compute`).
+    compute: bool,
     /// Diagnostics: what the call's texture entries that name a whole
     /// texture state of its layout, one entry a texture in the title's
     /// order: the resource and the layout its last entry goes to; and the
@@ -1621,7 +1827,23 @@ impl Read {
                 return;
             }
             let depth_unordered = crate::resource::depth_and_unordered(resource);
-            let [before, after] = texture_sides(r.layout, r.access, r.sync, depth_unordered);
+            let [before, mut after] = texture_sides(r.layout, r.access, r.sync, depth_unordered);
+            // A compute list: what the entry leaves the texture in is what
+            // it can name, and is what the list publishes. An entry out of a
+            // layout it cannot name is not stated: its ordering stays, and
+            // the texture keeps the layout it is in.
+            if self.compute {
+                if !compute_names(before.0) {
+                    crate::queues::refused(crate::queues::Refused::GraphicsBefore);
+                    self.take(Global { sync: r.sync, access: r.access });
+                    return;
+                }
+                let named = compute_layout_after(after.0);
+                if named != after.0 {
+                    crate::queues::refused(crate::queues::Refused::GraphicsAfter);
+                    after.0 = named;
+                }
+            }
             let twin_copy = twin.and_then(|_| twin_barrier_actions(r.layout[0], r.layout[1], r.flags).1);
             if is_noop_rar_texture(before.0, after.0, r.flags, twin_copy.is_some()) {
                 #[cfg(feature = "diagnostics")]
@@ -1630,7 +1852,6 @@ impl Read {
                 }
                 return;
             }
-            let mut after = after;
             if let Some(slot) = guide {
                 if has_discard_flag {
                     self.guide_discard_flag = Some((slot, r.layout, r.flags));
@@ -1665,7 +1886,7 @@ impl Read {
             let mut elided_known_zero = false;
             // (Only an entry out of the undefined layout takes a texture into
             // use; props are cached on `HostTexture`, so zero COM calls here.)
-            if self.direct && r.layout[0] == LAYOUT_UNDEFINED && r.layout[1] != LAYOUT_UNDEFINED {
+            if (self.direct || self.compute) && r.layout[0] == LAYOUT_UNDEFINED && r.layout[1] != LAYOUT_UNDEFINED {
                 let (made_flags, format, samples) = copy.discard_zero_props();
                 if should_zero_on_discard(
                     discard_zero_mode(),
@@ -1673,8 +1894,15 @@ impl Read {
                     copy.in_alias_pool(),
                     copy.clear_color().is_some(),
                     false,
-                ) && let Some(taken) = taken(r.layout, r.flags, made_flags, format, samples)
+                ) && let Some(mut taken) = taken(r.layout, r.flags, made_flags, format, samples)
                 {
+                    // A compute list holds no target clear: zeros by copy.
+                    if self.compute && taken == Taken::Cleared {
+                        if !copy.clear_color_is_zero() {
+                            crate::queues::refused(crate::queues::Refused::ClearColor);
+                        }
+                        taken = Taken::Copied;
+                    }
                     if matches!(taken, Taken::Cleared | Taken::Copied)
                         && s3_fast_clear_enabled()
                         && copy.clear_color_is_zero()
@@ -2775,6 +3003,9 @@ pub(crate) fn record_buffers(list: &HostList, barriers: &[Buffer]) {
     if barriers.is_empty() {
         return;
     }
+    if list.compute {
+        return record_compute(&list.list7, &[], barriers, &[]);
+    }
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -3136,6 +3367,9 @@ fn can_collapse_copy_wait(deferred: Option<Wait>, incoming: Wait, deep_barriers:
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    if on_compute(list7) {
+        return record_compute(list7, globals, &[], textures);
+    }
     if globals.iter().all(global_legal) && textures.iter().all(texture_legal) {
         emit_globals_and_textures(list7, globals, textures);
     } else {
@@ -3248,6 +3482,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     READ.with_borrow_mut(|read| {
         // SAFETY: a plain query on a live list.
         read.direct = unsafe { list.list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
+        read.compute = list.compute;
         self::read(count, groups, read);
         if let Some((slot, layout, kept)) = read.guide_discard {
             crate::gbuffer::guide_discarded(slot, layout, kept, list.id());
@@ -5141,7 +5376,213 @@ pub(crate) mod stats {
 }
 
 #[cfg(test)]
-mod scope_hardware_test;
+pub(crate) mod scope_hardware_test;
+
+#[cfg(test)]
+mod compute_queue_test;
+
+#[cfg(test)]
+mod compute_filter_tests {
+    use super::*;
+
+    /// The layouts a compute list can name: COMMON, GENERIC_READ,
+    /// UNORDERED_ACCESS, SHADER_RESOURCE, COPY_SOURCE, COPY_DEST, the
+    /// COMPUTE_QUEUE ones, and UNDEFINED.
+    const NAMED: [u32; 14] = [0, 1, 3, 6, 7, 8, 24, 25, 26, 27, 28, 29, LAYOUT_UNDEFINED, LAYOUT_KEEP];
+
+    fn inside(sync: u32, access: u32) -> bool {
+        sync & !COMPUTE_SYNCS == 0 && access & !(COMPUTE_ACCESSES | ACCESS_NO_ACCESS) == 0
+    }
+
+    fn every_access() -> impl Iterator<Item = u32> {
+        std::iter::once(ACCESS_COMMON).chain((0..17).map(|bit| 1 << bit)).chain([ACCESS_NO_ACCESS])
+    }
+
+    const SYNCS: [u32; 19] = [
+        SYNC_NONE,
+        SYNC_ALL,
+        SYNC_DRAW,
+        SYNC_INDEX_INPUT,
+        SYNC_VERTEX_SHADING,
+        SYNC_PIXEL_SHADING,
+        SYNC_DEPTH_STENCIL,
+        SYNC_RENDER_TARGET,
+        SYNC_COMPUTE_SHADING,
+        SYNC_RAYTRACING,
+        SYNC_COPY,
+        SYNC_RESOLVE,
+        SYNC_EXECUTE_INDIRECT,
+        SYNC_ALL_SHADING,
+        SYNC_NON_PIXEL_SHADING,
+        SYNC_CLEAR_UAV,
+        SYNC_BUILD_RTAS,
+        SYNC_COPY_RTAS,
+        SYNC_SPLIT,
+    ];
+
+    #[test]
+    fn every_wait_of_ours_is_inside_what_a_compute_list_names() {
+        let waits = [
+            Wait::CopyBefore,
+            Wait::BufferCopyBefore,
+            Wait::CopyBetween,
+            Wait::CopyAfter,
+            Wait::BufferCopyAfter,
+            #[cfg(feature = "diagnostics")]
+            Wait::Dump,
+        ];
+        for wait in waits {
+            let global = wait.global();
+            let filtered = sanitize_global(compute_global(global));
+            for side in 0..2 {
+                assert!(inside(filtered.sync[side], filtered.access[side]), "{filtered:?}");
+                assert!(pair_legal(filtered.sync[side], filtered.access[side]));
+            }
+            if (0..2).all(|side| inside(global.sync[side], global.access[side])) {
+                assert_eq!(filtered, sanitize_global(global));
+            }
+        }
+    }
+
+    #[test]
+    fn every_side_is_filtered_into_the_compute_set_and_left_alone_inside_it() {
+        for sync in SYNCS.into_iter().flat_map(|a| SYNCS.into_iter().map(move |b| a | b)) {
+            for access in every_access() {
+                let (s, a) = compute_side(sync, access);
+                let (s, a) = sanitize_pair(s, a);
+                assert!(inside(s, a), "{sync:#x} {access:#x} -> {s:#x} {a:#x}");
+                if inside(sync, access) {
+                    assert_eq!(compute_side(sync, access), (sync, access));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_side_with_graphics_access_only_becomes_all_and_common() {
+        let (sync, access) = compute_side(SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET);
+        assert_eq!((sync, access), (SYNC_ALL, ACCESS_COMMON));
+        assert_eq!(compute_side(SYNC_SPLIT, ACCESS_DEPTH_STENCIL_WRITE), (SYNC_SPLIT, ACCESS_COMMON));
+        let both = compute_side(SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE | ACCESS_VERTEX_BUFFER);
+        assert_eq!(both, (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE));
+    }
+
+    #[test]
+    fn every_filtered_global_is_one_d3d12_takes() {
+        let single: Vec<u32> = (0..17).map(|bit| 1 << bit).collect();
+        let pairs = single.iter().flat_map(|&a| single.iter().map(move |&b| a | b));
+        let accesses: Vec<u32> = [ACCESS_COMMON, ACCESS_NO_ACCESS].into_iter().chain(pairs).collect();
+        for &before in &accesses {
+            for &after in &accesses {
+                for sync in [SYNC_NONE, SYNC_ALL, SYNC_COPY, SYNC_DRAW, SYNC_SPLIT] {
+                    let g = sanitize_global(compute_global(Global { sync: [sync, sync], access: [before, after] }));
+                    if g.sync == [SYNC_NONE, SYNC_NONE] {
+                        continue;
+                    }
+                    assert!(g.global_takes(), "{before:#x} {after:#x} {sync:#x} -> {g:?}");
+                    for side in 0..2 {
+                        assert!(inside(g.sync[side], g.access[side]) && pair_legal(g.sync[side], g.access[side]));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_side_that_lost_its_access_keeps_the_barrier_and_its_chain() {
+        let mut scratch = ComputeScratch::default();
+        // Written here, handed to a graphics stage, taken back.
+        let to = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_VERTEX_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_VERTEX_BUFFER],
+        };
+        let back = Global {
+            sync: [SYNC_VERTEX_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_VERTEX_BUFFER, ACCESS_SHADER_RESOURCE],
+        };
+        scratch.filter(&[to, back], &[], &[]);
+        assert_eq!(
+            scratch.globals,
+            [
+                Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] },
+                Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            ]
+        );
+    }
+
+    #[test]
+    fn every_layout_pair_is_named_or_the_barrier_is_left_out() {
+        for before in (0..30).chain([31, LAYOUT_UNDEFINED]) {
+            for after in (0..30).chain([31, LAYOUT_UNDEFINED]) {
+                for access in every_access() {
+                    let t = Texture {
+                        sync: [SYNC_ALL, SYNC_PIXEL_SHADING],
+                        access: [ACCESS_COMMON, access],
+                        layout: [before, after],
+                        resource: std::ptr::null_mut(),
+                        sub: WHOLE,
+                        flags: 0,
+                    };
+                    match compute_texture(t) {
+                        None => assert!(
+                            !NAMED.contains(&before) || (before != LAYOUT_UNDEFINED && !NAMED.contains(&after)),
+                            "{before} -> {after} left out"
+                        ),
+                        Some(f) => {
+                            assert!(NAMED.contains(&before), "{before} stated");
+                            assert!(before == LAYOUT_UNDEFINED || NAMED.contains(&after), "{before} -> {after}");
+                            assert_eq!(f.layout[0], before);
+                            assert!(NAMED.contains(&f.layout[1]), "{after} -> {}", f.layout[1]);
+                            if NAMED.contains(&after) {
+                                assert_eq!(f.layout[1], after);
+                            }
+                            for side in 0..2 {
+                                assert!(inside(f.sync[side], f.access[side]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The DIRECT_QUEUE layouts keep their access as plain layouts.
+        let plain = [18, 19, 20, 21, 22, 23].map(compute_layout_after);
+        assert_eq!(plain, [0, 1, 3, 6, 7, 8]);
+    }
+
+    #[test]
+    fn a_barrier_out_of_a_graphics_layout_keeps_its_order_and_states_no_layout() {
+        let mut scratch = ComputeScratch::default();
+        let t = |sync, access, layout| Texture {
+            sync,
+            access,
+            layout,
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        };
+        let out_of_target = t(
+            [SYNC_RENDER_TARGET, SYNC_COMPUTE_SHADING],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+        );
+        // The second barrier of a pair of the layer's around a use.
+        let back_to_target = t(
+            [SYNC_COPY, SYNC_RENDER_TARGET],
+            [ACCESS_COPY_SOURCE, ACCESS_RENDER_TARGET],
+            [LAYOUT_COPY_SOURCE, LAYOUT_RENDER_TARGET],
+        );
+        scratch.filter(&[], &[], &[out_of_target, back_to_target]);
+        assert!(scratch.textures.is_empty());
+        assert_eq!(
+            scratch.globals,
+            [
+                // (Any access before goes with any access after alone.)
+                Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] },
+                Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE, ACCESS_COMMON] },
+            ]
+        );
+    }
+}
 
 #[cfg(test)]
 mod gb202_probes_test;

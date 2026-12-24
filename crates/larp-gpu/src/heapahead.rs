@@ -328,6 +328,12 @@ fn parse_mode(raw: Option<&str>) -> Mode {
     }
 }
 
+/// Whether `LARP_HEAP_AHEAD`'s value `raw` asks for a pass, in either form
+/// (the compute queue is refused beside both, `crate::queues`).
+pub(crate) fn asked(raw: Option<&str>) -> bool {
+    parse_mode(raw) != Mode::Off
+}
+
 #[inline]
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();

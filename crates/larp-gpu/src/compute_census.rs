@@ -23,6 +23,7 @@ counters! {
     TitleTextures = "title_texture_barriers",
     LayerTextures = "layer_texture_barriers",
     Draws = "draws",
+    DrawStates = "draw_state_calls",
     Meshes = "mesh_dispatches",
     TargetClears = "target_clears",
     Resolves = "resolves",
@@ -51,6 +52,7 @@ counters! {
     FoundDirect = "found_before_direct",
     FoundGenericRead = "found_direct_generic_read",
     DiscardsUnheld = "found_discards_not_held",
+    UsedDirect = "used_published_direct",
     OwnUse = "legacy_own_use",
     Prelude = "legacy_prelude_generic_read",
 }
@@ -125,6 +127,20 @@ pub(crate) fn texture(copy: &crate::resource::HostTexture) -> String {
     format!("format {} {}x{}", desc.Format.0, desc.Width, desc.Height)
 }
 
+/// The host texture's object name, where objects are named
+/// (`crate::host::names_on`): empty otherwise.
+pub(crate) fn name(copy: &crate::resource::HostTexture) -> String {
+    use windows::Win32::Graphics::Direct3D::WKPDID_D3DDebugObjectNameW;
+    let mut name = [0u16; 512];
+    let mut size = std::mem::size_of_val(&name) as u32;
+    // SAFETY: a live resource, and a buffer of `size` bytes.
+    let got = unsafe {
+        copy.texture.GetPrivateData(&WKPDID_D3DDebugObjectNameW, &mut size, Some(name.as_mut_ptr().cast()))
+    };
+    let units = if got.is_ok() { size as usize / 2 } else { 0 };
+    String::from_utf16_lossy(&name[..units]).trim_end_matches('\0').to_string()
+}
+
 /// Where a barrier layout may stand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Layout {
@@ -182,6 +198,12 @@ pub(crate) fn layer(list: &HostList, barriers: &[crate::barriers::Texture], plac
     for t in barriers {
         barrier(list, false, t.layout, || format!("{place}, texture {:p}", t.resource()));
     }
+}
+
+/// How often `n` was counted in the window so far.
+#[cfg(test)]
+pub(crate) fn count(n: N) -> u64 {
+    COUNT[n as usize].load(Relaxed)
 }
 
 /// The report window's line.
